@@ -9,6 +9,7 @@ import pandas as pd
 from scripts.mainboard_scan import deliver, diagnose, scan
 from data_provider import mainboard_free as free
 from src.mainboard_rules import Quote, Rules, eligible, parse_quote, quality, technical
+from src.mainboard_watch import watch_codes
 
 
 class TestMainboard(unittest.TestCase):
@@ -81,9 +82,28 @@ class TestMainboard(unittest.TestCase):
     @patch("scripts.mainboard_scan.explain", return_value="")
     def test_all_hits(self, explain, sleep):
         sent = []
-        deliver(("扫描", [f"命中{i}" for i in range(16)], 0), lambda s: sent.append(s) or True)
-        self.assertEqual(len(sent), 4)
-        self.assertEqual("".join(sent).count("命中"), 16)
+        deliver(("扫描", [f"命中{i}" for i in range(16)], 0, ["自选"]), lambda s: sent.append(s) or True)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0].count("命中"), 16)
+        self.assertEqual(sent[1], "自选")
+
+    def test_watch_codes(self):
+        self.assertEqual(watch_codes("000001"), (["000001.SZ"], 0))
+        self.assertEqual(watch_codes("600519，sh600519 000001.sz\n300750,688001,920001,SH000001"),
+                         (["600519.SH", "000001.SZ"], 4))
+        self.assertEqual(watch_codes(""), ([], 0))
+
+    @patch("scripts.mainboard_scan.time.sleep")
+    def test_empty_recommendations_and_failed_first_delivery(self, sleep):
+        for ok in (True, False):
+            send = Mock(side_effect=[ok, True])
+            result = ("无符合条件的股票", [], 0, ["自选股"])
+            if ok:
+                deliver(result, send)
+            else:
+                with self.assertRaises(RuntimeError):
+                    deliver(result, send)
+            self.assertEqual([c.args[0] for c in send.call_args_list], [result[0], "自选股"])
 
     @patch("data_provider.mainboard_free.requests.get")
     def test_sohu_units_and_dates(self, get):
@@ -139,9 +159,10 @@ class TestMainboard(unittest.TestCase):
             diagnose("test-all", datetime.now(), send)
         send.assert_called_once()
 
+    @patch("scripts.mainboard_scan.explain", return_value="模拟风险提示")
     @patch("scripts.mainboard_scan.quotes")
     @patch("scripts.mainboard_scan.fetch")
-    def test_full_scan(self, fetch, quotes):
+    def test_full_scan(self, fetch, quotes, explain):
         codes = [f"{n:06}.SZ" for n in range(1, 2001)]
         quiet = Quote(10., 10., 10., 120., self.q.stamp)
         quotes.return_value = {code: self.q if i < 2 else quiet for i, code in enumerate(codes)}
@@ -162,7 +183,13 @@ class TestMainboard(unittest.TestCase):
                                      debt_to_assets=45., profit_dedt=100.))
 
         fetch.side_effect = fixture
-        summary, hits, missing = scan(None, datetime(2026, 12, 14, 15, 30), False)
+        summary, hits, missing, watch = scan(None, datetime(2026, 12, 14, 15, 30), False,
+                                             stock_list="000003,300750,688001")
+        report = "\n".join(watch)
+        for value in ("我的自选股", "000003.SZ", "MA60", "MACD", "RSI", "ROE 1.0%", "模拟风险提示"):
+            self.assertIn(value, report)
+        for value in ("300750", "688001", "持仓", "盈亏"):
+            self.assertNotIn(value, report)
         self.assertEqual(missing, 0)
         self.assertEqual(len(hits), 1)
         self.assertIn(codes[0], hits[0])

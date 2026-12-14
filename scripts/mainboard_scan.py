@@ -9,6 +9,7 @@ import pandas as pd
 import requests
 
 from src.mainboard_rules import Quote, Rules, eligible, parse_quote, quality, technical
+from src.mainboard_watch import describe, watch_codes
 
 
 def fetch(api, method, **params):
@@ -57,7 +58,7 @@ def quotes(codes, today, noon):
     return result
 
 
-def scan(api, now, noon, replay=False):
+def scan(api, now, noon, replay=False, stock_list=""):
     day = now.strftime("%Y%m%d")
     cal = fetch(api, "trade_cal", exchange="SSE", is_open="1",
                 start_date=(now - timedelta(days=130)).strftime("%Y%m%d"),
@@ -78,15 +79,19 @@ def scan(api, now, noon, replay=False):
              if eligible(r.ts_code, r.name) and r.list_date and r.list_date <= cutoff}
     if len(names) < 2000:
         raise RuntimeError("Incomplete mainboard universe")
-    live = {} if replay else quotes(names, day, noon)
+    watched, skipped = watch_codes(stock_list)
+    listed = {r.ts_code: r.name for r in stocks.itertuples()
+              if eligible(r.ts_code, "") and r.list_date and r.list_date <= day}
+    universe = set(names) | (set(watched) & listed.keys())
+    live = {} if replay else quotes(sorted(universe), day, noon)
     from data_provider.mainboard_free import FreeMarket, histories
     history = None
     if isinstance(api, FreeMarket):
-        history = histories(days[-61:] if replay else days[-61:-1], sorted(names))
+        history = histories(days[-61:] if replay else days[-61:-1], sorted(listed))
     if replay:
         current = history[day]
-        live = {r.ts_code: Quote(r.close, r.pre_close, r.open, r.vol, day + "150000")
-                for r in current.itertuples() if r.ts_code in names and r.vol > 0}
+        live = {r.ts_code: Quote(r.close, r.pre_close, r.open, r.vol, day + "150000", r.high, r.low)
+                for r in current.itertuples() if r.ts_code in universe and r.vol > 0}
         if len(live) < len(names) * 0.95:
             raise RuntimeError("Insufficient replay data")
     frames = []
@@ -101,32 +106,43 @@ def scan(api, now, noon, replay=False):
     hits = []
     missing = 0
     complete = 0
-    for code, h in pd.concat(frames).groupby("ts_code"):
+    groups = pd.concat(frames).groupby("ts_code")
+    financial = {}
+
+    def report_for(code, private=False):
+        if code not in financial:
+            extra = {"private_watch": True} if private and isinstance(api, FreeMarket) else {}
+            try:
+                financial[code] = fetch(
+                    api, "fina_indicator", ts_code=code, **extra,
+                    start_date=(now - timedelta(days=1300)).strftime("%Y%m%d"), end_date=day,
+                    fields="ann_date,end_date,profit_dedt,roe,ocfps,debt_to_assets,tr_yoy,dt_netprofit_yoy"
+                ).dropna(subset=["ann_date", "end_date"])
+            except (RuntimeError, KeyError):
+                financial[code] = pd.DataFrame()
+        return financial[code]
+
+    for code, h in groups:
+        if code not in names:
+            continue
         complete += int(len(h) == 60)
         q = live[code]
         signal = technical(h, q, rules)
         if not signal:
             continue
-        # 只为可能入选的股票请求财报，基本面始终拥有否决权。
-        try:
-            reports = fetch(api, "fina_indicator", ts_code=code,
-                            start_date=(now - timedelta(days=1300)).strftime("%Y%m%d"),
-                            end_date=day,
-                            fields="ann_date,end_date,profit_dedt,roe,ocfps,debt_to_assets,tr_yoy,dt_netprofit_yoy")
-        except RuntimeError:
-            missing += 1
-            continue
+        reports = report_for(code)
         if reports.empty:
             missing += 1
             continue
-        facts = quality(reports.dropna(subset=["ann_date", "end_date"]), day, rules)
+        facts = quality(reports, day, rules)
         if facts:
             hits.append(f"**{names[code]} {code}**　{q.price:.2f} 元（{q.stamp[8:10]}:{q.stamp[10:12]}）"
                         f"\n{facts}\n{signal}")
-    if complete < len(live) * 0.85:
+    active = len(names.keys() & live.keys())
+    if complete < active * 0.85:
         raise RuntimeError("Too few complete 60-day histories")
     title = "历史回放 · 按当前上市名单，非实时信号" if replay else ("午间观察 · 未收盘，待复核" if noon else "收盘确认")
-    summary = (f"**{day} 沪深主板 · {title}**\n基础池 {len(names)}，有效快照 {len(live)}，"
+    summary = (f"## 主板推荐 · {title}\n{day}　基础池 {len(names)}，有效快照 {active}，"
                f"完整60日历史 {complete}，通过 {len(hits)} 只。")
     if complete < len(names):
         summary += "\n停牌、快照过期或历史不足的股票未参加筛选。"
@@ -134,7 +150,30 @@ def scan(api, now, noon, replay=False):
         summary += f"\n⚠️ {missing} 只财报请求失败或为空，结果不完整。"
     elif not hits:
         summary += "\n有效数据范围内无符合全部条件的股票。"
-    return summary, hits, missing
+    watch = [f"## 我的自选股 · {title}\n{day}　沪深主板自选 {len(watched)} 只"]
+    watch_analysis = []
+    if skipped:
+        watch.append(f"已忽略 {skipped} 个非沪深主板或格式不符的代码。")
+    if not watched:
+        watch.append("没有有效的自选股，请检查仓库 Secrets 中的 STOCK_LIST。")
+    for code in watched:
+        if code not in listed:
+            watch.append(f"{code}　未在当期上市名单中找到。")
+            continue
+        try:
+            bars = groups.get_group(code) if code in groups.groups else None
+            item = describe(code, listed[code], live.get(code), bars,
+                            report_for(code, private=True) if code in live else None, day)
+            watch.append(item)
+            if code in live:
+                watch_analysis.append(item)
+        except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+            watch.append(f"{code}　数据异常，无法生成该股分析。")
+    if watch_analysis:
+        note = explain(title + "\n" + "\n\n".join(watch_analysis))
+        if note:
+            watch.append(note)
+    return summary, hits, missing, watch
 
 
 def explain(text):
@@ -162,20 +201,21 @@ def explain(text):
 
 
 def deliver(result, send):
-    summary, hits, missing = result
-    pages = [hits[i:i + 5] for i in range(0, len(hits), 5)] or [[]]
+    summary, hits, missing, watch = result
     failed = False
     deadline = time.monotonic() + 240
-    for i, page in enumerate(pages, 1):
-        parts = [f"{summary}（{i}/{len(pages)}）"]
-        for hit in page:
-            note = explain(summary + "\n" + hit) if time.monotonic() < deadline else "百炼解读超时，保留规则报告。"
-            parts.append((hit + "\n" + note).strip())
+    parts = [summary]
+    for hit in hits:
+        note = explain(summary + "\n" + hit) if time.monotonic() < deadline else "百炼解读超时，保留规则报告。"
+        parts.append((hit + "\n" + note).strip())
+    if hits:
         parts.append("目标按区间高度推算，无到达保证。注意假突破及回撤风险。")
-        if not send("\n\n".join(parts)):
-            failed = True
-        if i < len(pages):
-            time.sleep(1.2)
+    # FeishuSender 按实际请求字节数处理超长消息，不再固定每五只分页。
+    if not send("\n\n".join(parts)):
+        failed = True
+    time.sleep(1.2)
+    if not send("\n\n".join(watch)):
+        failed = True
     if failed or missing:
         raise RuntimeError("Incomplete financial coverage or delivery")
 
@@ -271,7 +311,7 @@ def main():
         if os.getenv("MAINBOARD_USE_TUSHARE") == "true" and not replay:
             from data_provider.tushare_fetcher import _TushareHttpClient
             api = _TushareHttpClient(os.environ["TUSHARE_TOKEN"], api_url="https://api.tushare.pro")
-        result = scan(api, now, args.session == "noon", replay)
+        result = scan(api, now, args.session == "noon", replay, os.getenv("STOCK_LIST", ""))
         if replay and result is None:
             raise RuntimeError("Replay date is not a trading day")
     except Exception as error:

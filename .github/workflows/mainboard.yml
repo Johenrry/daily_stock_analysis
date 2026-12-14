@@ -6,7 +6,7 @@ on:
       - '.github/workflows/mainboard.yml'
       - 'data_provider/mainboard_free.py'
       - 'scripts/mainboard*'
-      - 'src/mainboard_rules.py'
+      - 'src/mainboard*.py'
   schedule:
     - cron: '40 3 * * 1-5'
     - cron: '30 7 * * 1-5'
@@ -54,6 +54,7 @@ jobs:
         env:
           SESSION: ${{ inputs.session || (github.event.schedule == '40 3 * * 1-5' && 'noon' || 'close') }}
           REPLAY_DATE: ${{ inputs.replay_date }}
+          STOCK_LIST: ${{ secrets.STOCK_LIST }}
           MAINBOARD_USE_TUSHARE: ${{ vars.MAINBOARD_USE_TUSHARE }}
           TUSHARE_TOKEN: ${{ vars.MAINBOARD_USE_TUSHARE == 'true' && secrets.TUSHARE_TOKEN || '' }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}

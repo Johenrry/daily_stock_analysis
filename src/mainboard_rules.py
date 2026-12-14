@@ -53,6 +53,8 @@ class Quote:
     opening: float
     volume: float
     stamp: str
+    high: float | None = None
+    low: float | None = None
 
 
 def parse_quote(payload, day, noon):
@@ -69,7 +71,11 @@ def parse_quote(payload, day, noon):
     except ValueError:
         return None
     if all(math.isfinite(x) and x > 0 for x in values):
-        return Quote(*values, stamp)
+        try:
+            high, low = float(f[33]), float(f[34])
+        except ValueError:
+            high = low = None
+        return Quote(*values, stamp, high, low)
 
 
 def descending_resistance(high):
@@ -88,6 +94,11 @@ def descending_resistance(high):
     return None
 
 
+def adjustment_factors(close, previous, quote):
+    # 每日除权参考价与实际前收的比例，向前累积
+    return np.cumprod((np.r_[previous[1:], quote.previous] / close)[::-1])[::-1]
+
+
 def technical(h, quote, rules):
     # h 按交易日从早到晚排列，要求连续 60 个交易日有效
     if len(h) != 60:
@@ -98,8 +109,7 @@ def technical(h, quote, rules):
     v20, v30 = (quote.volume / raw[-n:, 4].mean() for n in (20, 30))
     if min(v20, v30) < rules.min_volume_multiple:
         return None
-    # 每日除权参考价与实际前收的比例，向前累积
-    factor = np.cumprod((np.r_[raw[1:, 1], quote.previous] / raw[:, 0])[::-1])[::-1]
+    factor = adjustment_factors(raw[:, 0], raw[:, 1], quote)
     c, high, low = raw[:, :1].ravel() * factor, raw[:, 2] * factor, raw[:, 3] * factor
     p = quote.price
     if p <= max(quote.previous, quote.opening):

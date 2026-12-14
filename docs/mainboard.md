@@ -1,15 +1,21 @@
 # 沪深主板放量扫描
 
-本版本基于 daily_stock_analysis 的 c3baa06。只改云端定时入口，原“每日股票分析”保留手动运行。新任务不读取 STOCK_LIST。Web、桌面端和 Docker 没有新增开关。
+交易日 11:40、15:30 各扫描一次。每次先发“主板推荐”，再发“我的自选股”。旧的“每日股票分析”保留手动运行。Web、桌面端和 Docker 没有新增开关。
 
 ## 在自己的 Fork 中启用
 
 1. 将交付包中的同名文件按原目录放在仓库根目录，包含隐藏的 .github。使用 GitHub 网页编辑或本地 Git 将变更保存到默认分支。若 Fork 版本不同，原 00-daily-analysis.yml 只需移除 schedule 段，避免 18 点另发一次。不要将密钥写入文件。
-2. 打开 Settings → Secrets and variables → Actions。Secrets 下添加 FEISHU_WEBHOOK_URL。签名和关键词校验分别用 FEISHU_WEBHOOK_SECRET 和 FEISHU_WEBHOOK_KEYWORD。只配置飞书就能跑规则版。
+2. 打开 Settings → Secrets and variables → Actions。在 Repository secrets 填写 FEISHU_WEBHOOK_URL 和 STOCK_LIST。签名和关键词校验分别用 FEISHU_WEBHOOK_SECRET 和 FEISHU_WEBHOOK_KEYWORD。已有同名仓库密钥直接复用。
 3. 默认使用免费数据源，无需 Tushare 积分，已有 Token 可保留。仅主动设置仓库变量 MAINBOARD_USE_TUSHARE=true 时，午间和收盘改用原 Tushare 数据通道，需设置 TUSHARE_TOKEN 并具备相应权限。自检和回放仍走免费源。
 4. 可选百炼。Secrets 添加 LLM_DASHSCOPE_API_KEY。Variables 添加 LLM_DASHSCOPE_MODELS，填控制台可用的一个模型 ID，多个只用首个。LLM_DASHSCOPE_BASE_URL 选填，默认北京 https://dashscope.aliyuncs.com/compatible-mode/v1 ，新加坡填 https://dashscope-intl.aliyuncs.com/compatible-mode/v1 。密钥须匹配[地域和地址](https://help.aliyun.com/zh/model-studio/base-url)。仅使用支持 OpenAI 兼容 chat/completions 的模型。启用后将入选个股报告逐只发给模型，可能计费。模型只补充风险说明，超时或失败保留规则结果。
 5. 在 Actions 启用工作流，选择“沪深主板放量扫描” → Run workflow。交易日午休选 noon，15 点以后当天选 close。非交易日静默，时段错误或数据故障会尝试发出告警。自动触发按北京时间 11:40 和 15:30，排队与执行会推迟送达。午间延迟至开盘后不会使用下午的快照冒充午盘。停用可在工作流菜单选 Disable workflow。
 6. 本地验证用 Python 3.13，先执行 python -m pip install -r scripts/mainboard-requirements.txt，再执行 python -m unittest discover -s tests -p test_mainboard.py。实际运行需先设置环境变量，再执行 python -m scripts.mainboard_scan close，会发送飞书。
+
+## 自选股
+
+STOCK_LIST 可只填一个六位代码，保留前导零。多只可填 `000001,600519`，也支持 `sz000001` 和 `600519.SH`。去重后按填写顺序汇总，排除创业板、科创板、北交所和其他非主板代码。未配置、无有效代码或个股停牌时第二条消息会提示原因，不自动添加示例股票。
+
+自选股不要求放量、符合推荐形态或财务达标。即使已进入推荐名单，也保留在自选股报告中。复用原项目 StockTrendAnalyzer 输出均线、趋势、MACD、RSI、支撑压力位，附涨跌幅、成交量对比和已披露的财务指标。午间为盘中观察。启用百炼时会将自选股分析汇总发给模型生成风险提示。不采集成本或持仓，不计算盈亏。自选股和推荐共用市场数据，整体扫描失败时发送故障提示。
 
 ## 首次使用
 
@@ -38,4 +44,4 @@
   - 底部弱转强要求昨收低于 5 个交易日前、昨收不高于当时 MA5，今天突破 MA5 和前 3 日高点。
   - 大区间突破要求前 60 日最高价相对最低价涨幅 ≤ 35%，今天突破区间最高价。
 - 目标按突破位加区间高度的 0.5 倍和 1 倍推算。三种形态依次取前 10、5、60 日低点为下界。多形态按上述顺序取首项测算，全部理由保留。已越过的目标不再显示，收盘跌回突破位下方视为失效。例子中突破位 10.40、区间低点 9.60，参考目标为 10.80、11.20 元。
-- 每期按代码排序，每 5 只一页，全部推送，无符合项也报告。午间与收盘独立扫描，可能重复。报告使用中文，适用于日线观察，无自动交易、持仓管理、业绩回测或收益承诺。阈值入口在 src/mainboard_rules.py 的 Rules，形态公式在 technical。
+- 推荐按代码排序，全部推送，无符合项也报告。noon、close、replay 都分推荐和自选股两条，超出飞书单条容量时自动拆分。自检不生成两份正式报告。报告使用中文，适用于日线观察，无自动交易、持仓管理、业绩回测或收益承诺。阈值入口在 src/mainboard_rules.py 的 Rules，形态公式在 technical。

@@ -70,6 +70,7 @@ def sina_quotes(batch, day, noon):
             fields = [""] * 41
             fields[3:7] = [f[3], f[2], f[1], str(float(f[8]) / 100)]
             fields[30] = f[30].replace("-", "") + f[31].replace(":", "")
+            fields[33:35] = f[4:6]
             quote = parse_quote("~".join(fields), day, noon)
             if quote:
                 out[symbol] = quote
@@ -97,7 +98,7 @@ def normalize_finance(data, code):
                             "ocfps", "tr_yoy", "dt_netprofit_yoy"]]
 
 
-def financials(code):
+def financials(code, *, cache_result=True):
     cache = CACHE / f"fin-{code}.csv"
     if cache.exists() and datetime.fromtimestamp(cache.stat().st_mtime).date() == datetime.now().date():
         return pd.read_csv(cache, dtype={"ann_date": str, "end_date": str})
@@ -110,7 +111,8 @@ def financials(code):
         r.raise_for_status()
         data = normalize_finance(pd.DataFrame(r.json()["data"]), code)
     CACHE.mkdir(exist_ok=True)
-    data.to_csv(cache, index=False)
+    if cache_result:
+        data.to_csv(cache, index=False)
     return data
 
 
@@ -264,5 +266,5 @@ class FreeMarket:
                 bao_job("stocks", [self.day], 75)
                 return read_frame(path)
         if method == "fina_indicator":
-            return financials(params["ts_code"])
+            return financials(params["ts_code"], cache_result=not params.get("private_watch", False))
         raise ValueError("Unknown data request")
