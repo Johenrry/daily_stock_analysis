@@ -17,9 +17,9 @@ COLUMNS = ["ts_code", "trade_date", "open", "close", "pre_close", "high", "low",
 ERRORS = (requests.RequestException, ValueError, TypeError, KeyError, IndexError, RuntimeError, OSError)
 
 
-def table(report, columns, where="", size=5000, sort="SECUCODE"):
+def table(report, columns, where="", size=5000, sort="SECUCODE", *, first_page=False):
     params = dict(reportName=report, columns=columns, pageSize=size, sortColumns=sort,
-                  sortTypes=-1, filter=where)
+                  sortTypes=",".join(["-1"] * len(sort.split(","))), filter=where)
     for base in ("https://datacenter-web.eastmoney.com/api/data/v1/get",
                  "https://datacenter.eastmoney.com/securities/api/data/v1/get"):
         try:
@@ -29,7 +29,7 @@ def table(report, columns, where="", size=5000, sort="SECUCODE"):
                 r.raise_for_status()
                 result = r.json()["result"]
                 rows.extend(result["data"])
-                if page >= result["pages"] or sort == "REPORT_DATE":
+                if page >= result["pages"] or first_page or sort == "REPORT_DATE":
                     return pd.DataFrame(rows)
         except ERRORS:
             continue
@@ -43,7 +43,7 @@ def listings(day):
         raise RuntimeError("Partial active stock list")
     if (pd.Timestamp(day) - pd.Timestamp(active.TRADE_DATE.max())).days > 15:
         raise RuntimeError("Stale stock list")
-    org = table("RPT_F10_BASIC_ORGINFO", "SECUCODE,LISTING_DATE",
+    org = table("RPT_F10_BASIC_ORGINFO", "SECUCODE,LISTING_DATE,EM2016,MAIN_BUSINESS",
                 '(TRADE_MARKETT in ("深交所主板","上交所主板"))')
     org["list_date"] = pd.to_datetime(org.LISTING_DATE).dt.strftime("%Y%m%d")
     return active.merge(org, left_on="ts_code", right_on="SECUCODE", validate="1:1")
@@ -86,6 +86,10 @@ def normalize_finance(data, code):
     d = d.dropna(subset=["ann_date", "end_date"]).sort_values("ann_date").drop_duplicates("end_date", keep="last")
     d = d.rename(columns={"KCFJCXSYJLR": "profit_dedt", "ROEJQ": "roe", "ZCFZL": "debt_to_assets",
                           "MGJYXJJE": "ocfps", "TOTALOPERATEREVE": "sales"})
+    extra = {"ROEKCJQ": "adj_roe", "NETCASH_OPERATE_PK": "cash", "PARENTNETPROFIT": "net",
+             "NEWCAPITALADER": "capital", "NONPERLOAN": "npl"}
+    for source, target in extra.items():
+        d[target] = pd.to_numeric(d.get(source), errors="coerce")
     d = d.set_index("end_date").sort_index()
     for col in ["profit_dedt", "roe", "debt_to_assets", "ocfps", "sales"]:
         d[col] = pd.to_numeric(d[col], errors="coerce")
@@ -95,11 +99,11 @@ def normalize_finance(data, code):
     if len(d) < 8:
         raise ValueError("Short financial history")
     return d.reset_index()[["ann_date", "end_date", "profit_dedt", "roe", "debt_to_assets",
-                            "ocfps", "tr_yoy", "dt_netprofit_yoy"]]
+                            "ocfps", "tr_yoy", "dt_netprofit_yoy", "sales", *extra.values()]]
 
 
 def financials(code, *, cache_result=True):
-    cache = CACHE / f"fin-{code}.csv"
+    cache = CACHE / f"fin3-{code}.csv"
     if cache.exists() and datetime.fromtimestamp(cache.stat().st_mtime).date() == datetime.now().date():
         return pd.read_csv(cache, dtype={"ann_date": str, "end_date": str})
     try:

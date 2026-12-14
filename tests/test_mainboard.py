@@ -10,6 +10,7 @@ import pandas as pd
 from scripts.mainboard_scan import deliver, diagnose, scan
 from data_provider import mainboard_free as free
 from src.mainboard_rules import Quote, Rules, eligible, parse_quote, quality, technical
+from data_provider.mainboard_value import valuation
 from src.mainboard_watch import watch_codes
 from src.mainboard_research import Research
 from src.analyzer import AnalysisResult
@@ -28,6 +29,7 @@ class TestMainboard(unittest.TestCase):
         service.search_comprehensive_intel.return_value = {"risk_check": SearchResponse("样本", [a], "样本")}
         body, links, n = collect(service, "600519.SH", "样本", datetime(2026, 12, 14, 11, 40))
         self.assertEqual(n, 1)
+        self.assertIn("今日要闻", links)
         self.assertIn("样本公告", body)
         self.assertIn("https://example.org/a", links)
         self.assertNotIn("不应出现", body)
@@ -46,7 +48,7 @@ class TestMainboard(unittest.TestCase):
             dashboard={"battle_plan": {"action_checklist": ["验证量能"]}})
         research = Research()
         text = research("600519.SH", "样本", {}, "财报数据", "午间")
-        for field in ("新闻原文", "假设结论", "谨慎", "震荡整理", "等待确认", "验证量能", "注意回撤"):
+        for field in ("AI 操作建议", "观望", "新闻原文", "假设结论", "谨慎", "震荡整理", "等待确认", "验证量能", "注意回撤"):
             self.assertIn(field, text)
         self.assertIn("财报数据", analyzer.return_value.analyze.call_args.kwargs["analysis_context_pack_summary"])
         self.assertEqual(analyzer.return_value.analyze.call_args.kwargs["news_context"], "公告摘要")
@@ -112,14 +114,56 @@ class TestMainboard(unittest.TestCase):
         self.assertIsNone(parse_quote("~".join(f), "20261214", False))
         self.assertIsNone(parse_quote("~".join(f), "20261215", True))
 
+    def financial(self, roe=15.):
+        return pd.DataFrame(dict(end_date=["20221231", "20231231", "20241231", "20251231", "20260930"],
+                                 ann_date=["20230301", "20240301", "20250301", "20260301", "20261030"],
+                                 roe=roe, adj_roe=roe, cash=80., net=100., sales=[100, 110, 121, 134, 90],
+                                 ocfps=1., tr_yoy=6., dt_netprofit_yoy=7., capital=13., npl=1.,
+                                 debt_to_assets=45., profit_dedt=[100., 110., 121., 134., 90.]))
+
     def test_quality(self):
-        data = pd.DataFrame(dict(end_date=["20241231", "20251231", "20260930", "20261231"],
-                                 ann_date=["20250301", "20260301", "20261030", "20270301"],
-                                 roe=15., ocfps=1., tr_yoy=6., dt_netprofit_yoy=7.,
-                                 debt_to_assets=45., profit_dedt=[100., 110., 90., -1.]))
-        self.assertIn("20260930", quality(data, "20261214", Rules()))
-        data.loc[2, "debt_to_assets"] = 61
-        self.assertIsNone(quality(data, "20261214", Rules()))
+        data = self.financial()
+        check = lambda sector: quality(data, "20261214", Rules(), sector)
+        self.assertIn("20260930", check("消费")[0])
+        for key, value in [("cash", 0), ("cash", 79), ("adj_roe", 14), ("profit_dedt", 130),
+                           ("sales", 130), ("ann_date", "20261214"), ("net", float("nan"))]:
+            data.loc[3, key] = value
+            self.assertIsNone(check("消费"), key)
+            data = self.financial()
+        data.loc[4, "debt_to_assets"] = 90
+        self.assertIsNone(check("消费"))
+        self.assertIsNotNone(check("金融-银行"))
+        data.loc[4, "npl"] = 3
+        self.assertIsNone(check("金融-银行"))
+
+    @patch("data_provider.mainboard_value.heat", return_value="热度")
+    @patch("data_provider.mainboard_value.historical_pe", return_value=72)
+    def test_valuation(self, rank, activity):
+        frame = pd.DataFrame(dict(BOARD_CODE=["016165"] * 4, BOARD_NAME="样本", PE_TTM=15.,
+                                  TOTAL_SHARES=5e8, CLOSE_PRICE=10., PB_MRQ=[2., 1., 1., 1.]))
+
+        def check(growth, sector="消费"):
+            return valuation(frame, 0, 10., growth, sector, ["20261211"] * 20, Rules())
+
+        self.assertIsNone(check(20))
+        frame.loc[0, "TOTAL_SHARES"] += 1000
+        self.assertIsNone(check(10))
+        self.assertIn("PEG", check(11))
+        self.assertIsNone(check(11, "钢铁"))
+        rank.return_value = 50
+        self.assertIn("PE 满足", check(10))
+
+    def test_pullback(self):
+        prices = [10.] * 50 + [10.1, 10.2, 10.3, 10.4, 10.5, 10.6, 10.8, 11., 10.7, 10.5]
+        self.h["close"] = prices
+        self.h["pre_close"] = [10.] + prices[:-1]
+        self.h["high"] = self.h.close + 0.05
+        self.h["low"] = self.h.close - 0.05
+        self.h.loc[58:, "vol"] = 60.
+        q = Quote(10.9, 10.5, 10.6, 90., self.q.stamp)
+        self.assertIn("缩量回调", technical(self.h, q, Rules()))
+        self.h.loc[58:, "vol"] = 110.
+        self.assertIsNone(technical(self.h, q, Rules()))
 
     @patch("scripts.mainboard_scan.time.sleep")
     @patch("scripts.mainboard_scan.explain", return_value="")
@@ -204,8 +248,11 @@ class TestMainboard(unittest.TestCase):
 
     @patch("scripts.mainboard_scan.quotes")
     @patch("scripts.mainboard_scan.fetch")
-    def test_full_scan(self, fetch, quotes):
+    @patch("scripts.mainboard_scan.snapshot")
+    @patch("scripts.mainboard_scan.valuation", return_value="估值")
+    def test_full_scan(self, value, snapshot, fetch, quotes):
         codes = [f"{n:06}.SZ" for n in range(1, 2001)]
+        snapshot.return_value = pd.DataFrame({"row": 1}, index=codes)
         quiet = Quote(10., 10., 10., 120., self.q.stamp)
         quotes.return_value = {code: self.q if i < 2 else quiet for i, code in enumerate(codes)}
 
@@ -213,16 +260,12 @@ class TestMainboard(unittest.TestCase):
             if method == "trade_cal":
                 return pd.DataFrame(dict(cal_date=pd.bdate_range(end="20261214", periods=61).strftime("%Y%m%d")))
             if method == "stock_basic":
-                return pd.DataFrame(dict(ts_code=codes, name="样本", list_date="20100101"))
+                return pd.DataFrame(dict(ts_code=codes, name="样本", list_date="20100101", EM2016="消费", MAIN_BUSINESS="饮料"))
             if method == "daily":
                 return pd.DataFrame(dict(ts_code=codes, trade_date=params["trade_date"],
                                          **self.h.iloc[0].to_dict()))
             self.assertEqual(method, "fina_indicator")
-            return pd.DataFrame(dict(end_date=["20241231", "20251231", "20260930"],
-                                     ann_date=["20250301", "20260301", "20261030"],
-                                     roe=15. if params["ts_code"] == codes[0] else 1.,
-                                     ocfps=1., tr_yoy=6., dt_netprofit_yoy=7.,
-                                     debt_to_assets=45., profit_dedt=100.))
+            return self.financial(15. if params["ts_code"] == codes[0] else 1.)
 
         fetch.side_effect = fixture
         research = Mock(return_value="模拟深度研判")

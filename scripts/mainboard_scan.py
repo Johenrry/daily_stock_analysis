@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
+from data_provider.mainboard_value import snapshot, valuation
+from data_provider.mainboard_free import ERRORS, FreeMarket
 from src.mainboard_rules import Quote, Rules, eligible, parse_quote, quality, technical
 from src.mainboard_watch import describe, watch_codes
 
@@ -84,7 +86,7 @@ def scan(api, now, noon, replay=False, stock_list="", *, research=None):
               if eligible(r.ts_code, "") and r.list_date and r.list_date <= day}
     universe = set(names) | (set(watched) & listed.keys())
     live = {} if replay else quotes(sorted(universe), day, noon)
-    from data_provider.mainboard_free import FreeMarket, histories
+    from data_provider.mainboard_free import histories
     history = None
     if isinstance(api, FreeMarket):
         history = histories(days[-61:] if replay else days[-61:-1], sorted(listed))
@@ -108,15 +110,23 @@ def scan(api, now, noon, replay=False, stock_list="", *, research=None):
     complete = 0
     groups = pd.concat(frames).groupby("ts_code")
     financial = {}
+    finance_api = api if isinstance(api, FreeMarket) else FreeMarket(day)
+    profiles = stocks.set_index("ts_code").fillna("")
+    if "EM2016" not in profiles and finance_api is not api:
+        profiles = finance_api.query("stock_basic").set_index("ts_code").fillna("")
+    if "EM2016" not in profiles or "MAIN_BUSINESS" not in profiles:
+        missing += 1
+    try:
+        values = snapshot(days[-2])
+    except ERRORS:
+        values = pd.DataFrame()
+        missing += 1
 
     def report_for(code, private=False):
         if code not in financial:
-            extra = {"private_watch": True} if private and isinstance(api, FreeMarket) else {}
             try:
                 financial[code] = fetch(
-                    api, "fina_indicator", ts_code=code, **extra,
-                    start_date=(now - timedelta(days=1300)).strftime("%Y%m%d"), end_date=day,
-                    fields="ann_date,end_date,profit_dedt,roe,ocfps,debt_to_assets,tr_yoy,dt_netprofit_yoy"
+                    finance_api, "fina_indicator", ts_code=code, private_watch=private,
                 ).dropna(subset=["ann_date", "end_date"])
             except (RuntimeError, KeyError):
                 financial[code] = pd.DataFrame()
@@ -130,14 +140,33 @@ def scan(api, now, noon, replay=False, stock_list="", *, research=None):
         signal = technical(h, q, rules)
         if not signal:
             continue
-        reports = report_for(code)
-        if reports.empty:
+        if values.empty:
+            continue
+        if code not in values.index or code not in profiles.index:
             missing += 1
             continue
-        facts = quality(reports, day, rules)
-        if facts:
+        industry = profiles.loc[code].get("EM2016", "")
+        business = profiles.loc[code].get("MAIN_BUSINESS", "")
+        if not industry or not business:
+            missing += 1
+            continue
+        reports = report_for(code)
+        if reports.empty or not reports.cash.notna().any() or not reports.net.notna().any():
+            missing += 1
+            continue
+        passed = quality(reports, day, rules, industry)
+        if not passed:
+            continue
+        facts, growth = passed
+        try:
+            metrics = valuation(values, code, q.price, growth, industry, days[:-1], rules)
+        except ERRORS:
+            missing += 1
+            continue
+        if metrics:
+            business = business[:100] + ("…" if len(business) > 100 else "")
             picks[code] = (f"**{names[code]} {code}**　{q.price:.2f} 元（{q.stamp[8:10]}:{q.stamp[10:12]}）"
-                           f"\n{facts}\n{signal}")
+                           f"\n行业 {industry}。主营 {business}\n{facts}\n{metrics}\n{signal}")
     active = len(names.keys() & live.keys())
     if complete < active * 0.85:
         raise RuntimeError("Too few complete 60-day histories")
@@ -146,8 +175,10 @@ def scan(api, now, noon, replay=False, stock_list="", *, research=None):
                f"完整60日历史 {complete}，通过 {len(picks)} 只。")
     if complete < len(names):
         summary += "\n停牌、快照过期或历史不足的股票未参加筛选。"
-    if missing:
-        summary += f"\n⚠️ {missing} 只财报请求失败或为空，结果不完整。"
+    if values.empty:
+        summary += "\n⚠️ 估值快照不可用，本次无法确认推荐名单。"
+    elif missing:
+        summary += f"\n⚠️ 财报、行业或估值数据存在 {missing} 项缺失，推荐结果不完整。"
     elif not picks:
         summary += "\n有效数据范围内无符合全部条件的股票。"
     watch = [f"## 我的自选股 · {title}\n{day}　沪深主板自选 {len(watched)} 只"]
@@ -192,6 +223,8 @@ def scan(api, now, noon, replay=False, stock_list="", *, research=None):
                 _, details[code] = analyze(code)
             except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
                 details[code] = "暂时无法生成该股深度报告。"
+        if "**AI 操作建议**" not in details.get(code, "") or "护城河" not in details[code]:
+            entry += "\n行业景气阶段、竞争格局与护城河暂无可靠结论。"
         hits.append((entry + "\n\n" + details.get(code, "")).strip())
     return summary, hits, missing, watch
 
@@ -225,7 +258,7 @@ def deliver(result, send):
     failed = False
     parts = [summary, *hits]
     if hits:
-        parts.append("目标按区间高度推算，无到达保证。注意假突破及回撤风险。")
+        parts.append("目标依据区间高度或前高推算，无到达保证。注意假突破及回撤风险。")
     # FeishuSender 按实际请求字节数处理超长消息，不再固定每五只分页。
     if not send("\n\n".join(parts)):
         failed = True
@@ -261,13 +294,17 @@ def check_data(now):
     else:
         frame = pd.concat([east_history(code, dates) for code in codes])
     lines = [f"主板名单 {len(stocks)} 条，历史日线截至 {dates[-1]}。"]
+    valuation_frame = snapshot(dates[-1])
+    if not set(codes).issubset(valuation_frame.index) or "MAIN_BUSINESS" not in stocks:
+        raise RuntimeError("Missing profiles or valuations")
+    lines.append(f"估值快照覆盖 {len(valuation_frame)} 只。")
     for code in codes:
         bars = frame[frame.ts_code == code].sort_values("trade_date")
         if bars.trade_date.tolist() != dates or not (bars.vol > 0).all():
             raise RuntimeError("Incomplete sample history")
         reports = fetch(api, "fina_indicator", ts_code=code)
         report = reports[reports.ann_date < day].iloc[-1]
-        if not pd.notna(report.profit_dedt):
+        if not pd.notna(report.profit_dedt) or reports.cash.notna().sum() < 4:
             raise RuntimeError("No disclosed financials")
         lines.append(f"{code} 收盘 {bars.iloc[-1].close:.2f} 元，财报期 {report.end_date}。")
     if day in set(api.query("trade_cal").cal_date) and (now.hour >= 15 or 1130 <= now.hour * 100 + now.minute < 1300):

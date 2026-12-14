@@ -97,10 +97,16 @@ def collect(service, code, name, now):
         except Exception:
             failures.append("search")
 
+    def priority(item):
+        today = SearchService._normalize_news_publish_date(str(item.published_date or "")) == now.date()
+        material = re.search("业绩|预告|回购|减持|增持|立案|处罚|诉讼|重组|中标|合同|停牌|分红|风险|监管", item.title or "")
+        return (not today, not material if today else False, "公告" not in str(item.source))
+
     intel, sources, seen = {}, [], set()
     for dim, items in gathered.items():
         valid = []
-        for item in items:
+        items.sort(key=lambda x: str(x.published_date or ""), reverse=True)
+        for item in sorted(items, key=priority):
             stamp = str(item.published_date or "")
             published = SearchService._normalize_news_publish_date(stamp)
             window = 30 if dim == "market_analysis" else 7
@@ -127,13 +133,17 @@ def collect(service, code, name, now):
             intel[dim] = SearchResponse(name, valid, "、".join(dict.fromkeys(x.source for x in valid)))
     if not sources:
         msg = "资讯渠道暂不可用" if len(failures) >= len(feeds) else "近期未检出带日期的相关资讯"
-        return "", msg + "，舆情暂不判断。", 0
+        return "", "**今日要闻**　" + msg + "，舆情暂不判断。", 0
     # Give each available category space in the card before adding more headlines.
     ordered = [r.results[0] for r in intel.values()]
     ordered.extend(item for item in sources if item not in ordered)
-    lines = [f"**新闻与公告**　检出 {len(sources)} 条" + ("（部分来源不可用）" if failures else "")]
+    ordered.sort(key=priority)
+    today_count = sum(not priority(x)[0] for x in ordered)
+    heading = f"检出 {today_count} 条，重要事项优先" if today_count else "未检出可核时的当日消息"
+    lines = [f"**今日要闻**　{heading}", f"**新闻与公告**　检出 {len(sources)} 条" + ("（部分来源不可用）" if failures else "")]
     for item in ordered[:5]:
         day = SearchService._normalize_news_publish_date(item.published_date)
         title = re.sub(r"[\[\]\r\n]", "", item.title)[:62]
-        lines.append(f"- {day:%m-%d} [{title}]({item.url}) · {item.source}")
+        label = "今日 " + str(item.published_date)[11:16] if day == now.date() else day.strftime("%m-%d")
+        lines.append(f"- {label} [{title}]({item.url}) · {item.source}")
     return service.format_intel_report(intel, name), "\n".join(lines), len(sources)

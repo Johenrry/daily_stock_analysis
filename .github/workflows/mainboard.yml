@@ -12,6 +12,8 @@ on:
       - '.github/workflows/mainboard.yml'
       - 'data_provider/mainboard_free.py'
       - 'data_provider/mainboard_news.py'
+      - 'data_provider/mainboard_value.py'
+      - 'tests/test_mainboard.py'
       - 'scripts/mainboard*'
       - 'src/mainboard*.py'
   schedule:

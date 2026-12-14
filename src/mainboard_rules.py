@@ -9,9 +9,11 @@ import pandas as pd
 
 @dataclass(frozen=True)
 class Rules:
-    min_roe: float = 12
+    min_roe: float = 15
     max_debt: float = 60
-    min_growth: float = 5
+    min_growth: float = 10
+    min_cash_cover: float = 0.8
+    max_peg: float = 1.5
     min_volume_multiple: float = 2
     max_base_width: float = 0.35
     min_turnover_k: int = 100_000  # 千元
@@ -22,28 +24,42 @@ def eligible(code, name):
             and not re.search("ST|退", name.upper().replace(" ", "")))
 
 
-def quality(reports, today, rules):
+def quality(reports, today, rules, industry):
     data = reports.loc[(reports.ann_date < today) & (reports.end_date < today)]
     data = data.sort_values(["end_date", "ann_date"]).drop_duplicates("end_date", keep="last")
-    years = data[data.end_date.str.endswith("1231")].tail(2)
-    if len(years) < 2:
+    years = data[data.end_date.str.endswith("1231")].tail(4)
+    if len(years) != 4 or not industry:
         return None
-    y, q = years.iloc[-1], data.iloc[-1]
-    if (int(y.end_date[:4]) - int(years.iloc[0].end_date[:4]) != 1
+    base, y, q = years.iloc[0], years.iloc[-1], data.iloc[-1]
+    if (int(y.end_date[:4]) - int(base.end_date[:4]) != 3
             or (pd.Timestamp(today) - pd.Timestamp(y.end_date)).days > 490
             or (pd.Timestamp(today) - pd.Timestamp(q.end_date)).days > 210):
         return None
-    metrics = [*years.profit_dedt, y.roe, y.ocfps, q.profit_dedt, q.debt_to_assets,
-               q.tr_yoy, q.dt_netprofit_yoy]
-    if not all(pd.notna(v) and math.isfinite(v) for v in metrics):
+    recent = years.tail(3)
+    roe = recent.adj_roe.fillna(recent.roe)
+    values = [*years.sales, *years.profit_dedt, *recent.cash, *recent.net, q.profit_dedt, *roe]
+    if not all(pd.notna(v) and math.isfinite(v) and v > 0 for v in values):
         return None
-    if (min(years.profit_dedt) <= 0 or y.roe < rules.min_roe or y.ocfps <= 0
-            or q.profit_dedt <= 0 or not 0 <= q.debt_to_assets <= rules.max_debt
-            or min(q.tr_yoy, q.dt_netprofit_yoy) < rules.min_growth):
+    growth = [100 * ((y[k] / base[k]) ** (1 / 3) - 1) for k in ("sales", "profit_dedt")]
+    coverage = recent.cash.sum() / recent.net.sum()
+    if (roe.mean() < rules.min_roe or min(growth) + 1e-9 < rules.min_growth
+            or coverage < rules.min_cash_cover):
         return None
-    return (f"{y.end_date[:4]} 年 ROE {y.roe:.1f}%、每股经营现金流 {y.ocfps:.2f} 元，连续两年扣非盈利。"
-            f"截至 {q.end_date} 总营收、扣非利润同比 +{q.tr_yoy:.1f}%、+{q.dt_netprofit_yoy:.1f}%，"
-            f"负债率 {q.debt_to_assets:.1f}%。")
+    if "银行" in industry:
+        if not (12 <= q.capital <= 100 and 0 <= q.npl <= 2):
+            return None
+        leverage = f"资本充足率 {q.capital:.1f}%，不良率 {q.npl:.2f}%"
+    else:
+        if re.search("证券|保险|多元金融|非银金融|信托", industry):
+            return None  # No comparable solvency measures in this feed.
+        if not 0 <= q.debt_to_assets <= rules.max_debt:
+            return None
+        leverage = f"负债率 {q.debt_to_assets:.1f}%"
+    basis = "扣非" if recent.adj_roe.notna().all() else "扣非缺失年份用加权"
+    text = (f"{base.end_date[:4]}–{y.end_date[:4]} 营收、扣非净利年复合增长 {growth[0]:.1f}%、"
+            f"{growth[1]:.1f}%。近三年平均 ROE {roe.mean():.1f}%（{basis}），经营现金流逐年为正，"
+            f"累计为归母利润 {coverage:.2f} 倍。{q.end_date} {leverage}。")
+    return text, growth[1]
 
 
 @dataclass(frozen=True)
@@ -99,6 +115,37 @@ def adjustment_factors(close, previous, quote):
     return np.cumprod((np.r_[previous[1:], quote.previous] / close)[::-1])[::-1]
 
 
+def pullback(c, low, volume, quote):
+    p = quote.price
+    series = np.r_[c, p]
+    ma = [series[-n:].mean() for n in (5, 10, 20, 60)]
+    if not (p >= ma[0] > ma[1] > ma[2] > ma[3] and p <= ma[2] * 1.10):
+        return None
+    if any(p <= c[-n] for n in (5, 10, 20, 60)):
+        return None
+    # A fresh bullish alignment, followed by a 1–5 session retracement.
+    peak = len(c) - 6 + int(c[-6:].argmax())
+    length = len(c) - 1 - peak
+    if not length or not 0.02 <= 1 - c[-1] / c[peak] <= 0.08:
+        return None
+
+    def aligned(end):
+        return c[end-5:end].mean() > c[end-10:end].mean() > c[end-20:end].mean()
+
+    if not aligned(peak + 1) or all(aligned(i) for i in range(41, peak + 2)):
+        return None
+    floor = low[peak+1:].min()
+    support = c[-10:].mean()
+    if not c[-20:].mean() * 0.98 <= floor <= support * 1.02:
+        return None
+    avg = volume[peak+1:].mean()
+    if avg > 0.8 * volume[peak-4:peak+1].mean() or quote.volume < avg * 1.2:
+        return None
+    return (f"趋势初期缩量回调（MA5/10/20/60 多头向上，回调 {length} 日后放量收复短均线）。"
+            f"回调低点 {floor:.2f} 元，收盘跌破则失效。参考目标为前期收盘高点 {c[peak]:.2f} 元。"
+            if p < c[peak] else None)
+
+
 def technical(h, quote, rules):
     # h 按交易日从早到晚排列，要求连续 60 个交易日有效
     if len(h) != 60:
@@ -107,12 +154,15 @@ def technical(h, quote, rules):
     if not np.isfinite(raw).all() or raw.min() <= 0 or raw[-20:, 5].mean() < rules.min_turnover_k:
         return None
     v20, v30 = (quote.volume / raw[-n:, 4].mean() for n in (20, 30))
-    if min(v20, v30) < rules.min_volume_multiple:
-        return None
     factor = adjustment_factors(raw[:, 0], raw[:, 1], quote)
     c, high, low = raw[:, :1].ravel() * factor, raw[:, 2] * factor, raw[:, 3] * factor
     p = quote.price
     if p <= max(quote.previous, quote.opening):
+        return None
+    retrace = pullback(c, low, raw[:, 4], quote)
+    if retrace:
+        return retrace + f" 当日量为前20/30日均量 {v20:.2f}/{v30:.2f} 倍。"
+    if min(v20, v30) < rules.min_volume_multiple:
         return None
     bottom, roof = low.min(), high.max()
     if roof <= bottom:
