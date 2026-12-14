@@ -1,0 +1,42 @@
+name: 沪深主板放量扫描
+on:
+  schedule:
+    - cron: '40 3 * * 1-5'
+    - cron: '30 7 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      session:
+        description: 交易日午休选 noon，收盘后选 close
+        type: choice
+        options: [noon, close]
+        default: close
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: scripts/mainboard-requirements.txt
+      - run: python -m pip install -r scripts/mainboard-requirements.txt
+      - run: python -m unittest discover -s tests -p test_mainboard.py
+      - name: 扫描并推送
+        env:
+          SESSION: ${{ inputs.session || (github.event.schedule == '40 3 * * 1-5' && 'noon' || 'close') }}
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+          FEISHU_WEBHOOK_KEYWORD: ${{ secrets.FEISHU_WEBHOOK_KEYWORD }}
+          LLM_DASHSCOPE_API_KEY: ${{ secrets.LLM_DASHSCOPE_API_KEY }}
+          LLM_DASHSCOPE_BASE_URL: ${{ vars.LLM_DASHSCOPE_BASE_URL }}
+          LLM_DASHSCOPE_MODELS: ${{ vars.LLM_DASHSCOPE_MODELS }}
+        run: python -m scripts.mainboard_scan "$SESSION"

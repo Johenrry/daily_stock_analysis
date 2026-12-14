@@ -1,0 +1,17 @@
+python-dotenv
+tenacity
+sqlalchemy
+pandas>=2
+numpy
+requests
+PyYAML
+markdown2
+pypinyin
+json-repair
+httpx
+jinja2
+tzdata
+fake-useragent
+pydantic>=2
+exchange-calendars
+schedule
