@@ -5,11 +5,28 @@
 ## 在自己的 Fork 中启用
 
 1. 将交付包中的同名文件按原目录放在仓库根目录，包含隐藏的 .github。使用 GitHub 网页编辑或本地 Git 将变更保存到默认分支。若 Fork 版本不同，原 00-daily-analysis.yml 只需移除 schedule 段，避免 18 点另发一次。不要将密钥写入文件。
-2. 打开 Settings → Secrets and variables → Actions。Secrets 下添加 TUSHARE_TOKEN 和 FEISHU_WEBHOOK_URL。签名和关键词校验分别用 FEISHU_WEBHOOK_SECRET 和 FEISHU_WEBHOOK_KEYWORD。先只配置这几项就能跑规则版。
-3. Tushare 需要 trade_cal、stock_basic、daily 和 [fina_indicator](https://tushare.pro/document/2?doc_id=79) 权限，财务接口要求至少 2000 积分。每次请求约 60 个历史交易日的日线，另按技术候选逐股查财报。现价和当日量来自腾讯公开快照，网络、访问区域及限流可能影响覆盖。全体行情覆盖不足 95% 则停止并告警。部分财务请求失败会标注不完整，并将任务标为失败。财务字段缺失、报告过旧、历史不连续的股票跳过。
+2. 打开 Settings → Secrets and variables → Actions。Secrets 下添加 FEISHU_WEBHOOK_URL。签名和关键词校验分别用 FEISHU_WEBHOOK_SECRET 和 FEISHU_WEBHOOK_KEYWORD。只配置飞书就能跑规则版。
+3. 默认使用免费数据源，无需 Tushare 积分，已有 Token 可保留。仅主动设置仓库变量 MAINBOARD_USE_TUSHARE=true 时，午间和收盘改用原 Tushare 数据通道，需设置 TUSHARE_TOKEN 并具备相应权限。自检和回放仍走免费源。
 4. 可选百炼。Secrets 添加 LLM_DASHSCOPE_API_KEY。Variables 添加 LLM_DASHSCOPE_MODELS，填控制台可用的一个模型 ID，多个只用首个。LLM_DASHSCOPE_BASE_URL 选填，默认北京 https://dashscope.aliyuncs.com/compatible-mode/v1 ，新加坡填 https://dashscope-intl.aliyuncs.com/compatible-mode/v1 。密钥须匹配[地域和地址](https://help.aliyun.com/zh/model-studio/base-url)。仅使用支持 OpenAI 兼容 chat/completions 的模型。启用后将入选个股报告逐只发给模型，可能计费。模型只补充风险说明，超时或失败保留规则结果。
 5. 在 Actions 启用工作流，选择“沪深主板放量扫描” → Run workflow。交易日午休选 noon，15 点以后当天选 close。非交易日静默，时段错误或数据故障会尝试发出告警。自动触发按北京时间 11:40 和 15:30，排队与执行会推迟送达。午间延迟至开盘后不会使用下午的快照冒充午盘。停用可在工作流菜单选 Disable workflow。
 6. 本地验证用 Python 3.13，先执行 python -m pip install -r scripts/mainboard-requirements.txt，再执行 python -m unittest discover -s tests -p test_mainboard.py。实际运行需先设置环境变量，再执行 python -m scripts.mainboard_scan close，会发送飞书。
+
+## 首次使用
+
+在 Actions 选择“沪深主板放量扫描”，点 Run workflow，选 main 和 test-all。查看运行步骤的结果和飞书消息。如未配置百炼，请分开运行 test-data 和 test-feishu。test-all 中任一项失败都会标红，其他项目仍会尝试。
+
+| session | 作用 |
+|---|---|
+| test-data | 检查主板名单、两只样本股此前 60 日日线和财报。午休或收盘后还检测当日快照。无需密钥，不推送。相关代码推到 main 时自动运行此项 |
+| test-feishu | 只向群内发送测试消息 |
+| test-ai | 调用一次百炼并在运行日志显示结果，可能计费 |
+| test-all | 检查免费数据和百炼，合并成一条飞书测试通知 |
+| replay | replay_date 填最近 180 天内已结束的交易日，例如 2026-12-11。使用历史日线和当时已披露的报告，向飞书发回放结果，可能调用百炼 |
+| noon / close | 午间和盘后正式扫描，不填日期 |
+
+回放以当前上市公司和当前风险标记为范围，财务数据可能有后续修订，不能视作严格的历史回测。初次扫描需要建立缓存，耗时会比之后长。GitHub 缓存仅保存公开行情和财报，可能被平台清理。清理方式为在 Actions 的 Caches 中删除 mainboard-csv 前缀的缓存。
+
+交易日使用 XSHG 日历，必要时查询 BaoStock。证券名单用东方财富或 BaoStock，日线依次尝试搜狐批量、BaoStock 和东方财富。快照使用腾讯，缺失时查新浪。财报由东方财富多个入口提供，按同一报告期的累计值计算同比。数据提供方可能限流或调整字段，无法保证持续免费或等同于交易所原始数据。快照或单日历史覆盖低于 95%、连续历史覆盖低于有效快照的 85% 会中止。财报请求失败会报告不完整，字段缺失或过期的股票不会入选。
 
 ## 规则和读法
 

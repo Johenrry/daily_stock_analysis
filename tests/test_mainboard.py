@@ -1,10 +1,13 @@
 from datetime import datetime
+from pathlib import Path
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pandas as pd
 
-from scripts.mainboard_scan import deliver, scan
+from scripts.mainboard_scan import deliver, diagnose, scan
+from data_provider import mainboard_free as free
 from src.mainboard_rules import Quote, Rules, eligible, parse_quote, quality, technical
 
 
@@ -81,6 +84,60 @@ class TestMainboard(unittest.TestCase):
         deliver(("扫描", [f"命中{i}" for i in range(16)], 0), lambda s: sent.append(s) or True)
         self.assertEqual(len(sent), 4)
         self.assertEqual("".join(sent).count("命中"), 16)
+
+    @patch("data_provider.mainboard_free.requests.get")
+    def test_sohu_units_and_dates(self, get):
+        get.return_value.json.return_value = [{"status": 0, "code": "cn_600519", "hq": [
+            ["2026-12-11", "1538.68", "1542.00", "16.48", "1.08%", "1510.60",
+             "1550.00", "49685", "763111.31"],
+            ["2026-12-10", "1", "1", "0", "", "1", "1", "100", "1"]]}]
+        result = free.sohu_history(["600519.SH"], ["20261211"])
+        self.assertEqual(len(result), 1)
+        self.assertAlmostEqual(result.iloc[0].amount, 7631113.1)
+        self.assertEqual(result.iloc[0].pre_close, 1525.52)
+        self.assertEqual(result.iloc[0].vol, 49685)
+
+    @patch("data_provider.mainboard_free.requests.get")
+    def test_sina_units(self, get):
+        row = [""] * 33
+        row[1:4] = ["10", "9", "11"]
+        row[8] = "10000"
+        row[30:32] = ["2026-12-11", "15:04:50"]
+        get.return_value.content = ('var hq_str_sz000001="' + ",".join(row) + '";').encode()
+        self.assertEqual(free.sina_quotes(["sz000001"], "20261211", False)["sz000001"].volume, 100)
+        self.assertFalse(free.sina_quotes(["sz000001"], "20261211", True))
+
+    def test_same_period_growth(self):
+        dates = pd.date_range("2023-03-31", periods=9, freq="QE")
+        data = pd.DataFrame(dict(SECUCODE="600519.SH", REPORT_DATE=dates, NOTICE_DATE=dates,
+                                 KCFJCXSYJLR=[50, 70, 80, 100, 60, 90, 115, 150, 72],
+                                 TOTALOPERATEREVE=[100, 150, 180, 200, 110, 180, 200, 220, 121],
+                                 ROEJQ=12, MGJYXJJE=10, ZCFZL=40))
+        last = free.normalize_finance(data, "600519.SH").iloc[-1]
+        self.assertAlmostEqual(last.dt_netprofit_yoy, 20.)
+        self.assertAlmostEqual(last.tr_yoy, 10.)
+
+    @patch("data_provider.mainboard_free.time.sleep")
+    @patch("data_provider.mainboard_free.sohu_history")
+    def test_cache(self, sohu, sleep):
+        sohu.return_value = pd.DataFrame([["000001.SZ", "20261211", 10, 11, 10, 12, 9, 100, 100]],
+                                         columns=free.COLUMNS)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(free, "CACHE", Path(tmp)):
+            for _ in range(2):
+                frame = free.histories(["20261211"], ["000001.SZ"])["20261211"]
+                self.assertEqual(frame.iloc[0].trade_date, "20261211")
+            self.assertEqual(sohu.call_count, 1)
+
+    @patch("scripts.mainboard_scan.explain", return_value="")
+    @patch("scripts.mainboard_scan.check_data", return_value="行情通过")
+    def test_diagnostics(self, data, ai):
+        send = Mock(return_value=True)
+        diagnose("test-data", datetime.now(), send)
+        send.assert_not_called()
+        ai.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "AI"):
+            diagnose("test-all", datetime.now(), send)
+        send.assert_called_once()
 
     @patch("scripts.mainboard_scan.quotes")
     @patch("scripts.mainboard_scan.fetch")

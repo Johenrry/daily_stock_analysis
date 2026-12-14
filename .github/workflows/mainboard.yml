@@ -1,15 +1,26 @@
 name: 沪深主板放量扫描
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/mainboard.yml'
+      - 'data_provider/mainboard_free.py'
+      - 'scripts/mainboard*'
+      - 'src/mainboard_rules.py'
   schedule:
     - cron: '40 3 * * 1-5'
     - cron: '30 7 * * 1-5'
   workflow_dispatch:
     inputs:
       session:
-        description: 交易日午休选 noon，收盘后选 close
+        description: 自检选 test-all，午休选 noon，盘后选 close，回放选 replay
         type: choice
-        options: [noon, close]
-        default: close
+        options: [test-all, test-data, test-feishu, test-ai, noon, close, replay]
+        default: test-all
+      replay_date:
+        description: 仅回放填写，最近180天内已结束的交易日 YYYY-MM-DD
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -29,14 +40,26 @@ jobs:
           cache-dependency-path: scripts/mainboard-requirements.txt
       - run: python -m pip install -r scripts/mainboard-requirements.txt
       - run: python -m unittest discover -s tests -p test_mainboard.py
-      - name: 扫描并推送
+      - name: 提交后验证公开数据（不使用密钥）
+        if: github.event_name == 'push'
+        run: python -m scripts.mainboard_scan test-data
+      - uses: actions/cache@v4
+        if: github.event_name == 'schedule' || inputs.session == 'noon' || inputs.session == 'close' || inputs.session == 'replay'
+        with:
+          path: .mainboard-cache
+          key: mainboard-csv-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: mainboard-csv-v1-
+      - name: 主板扫描或配置自检
+        if: github.event_name != 'push'
         env:
           SESSION: ${{ inputs.session || (github.event.schedule == '40 3 * * 1-5' && 'noon' || 'close') }}
-          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+          REPLAY_DATE: ${{ inputs.replay_date }}
+          MAINBOARD_USE_TUSHARE: ${{ vars.MAINBOARD_USE_TUSHARE }}
+          TUSHARE_TOKEN: ${{ vars.MAINBOARD_USE_TUSHARE == 'true' && secrets.TUSHARE_TOKEN || '' }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
           FEISHU_WEBHOOK_KEYWORD: ${{ secrets.FEISHU_WEBHOOK_KEYWORD }}
           LLM_DASHSCOPE_API_KEY: ${{ secrets.LLM_DASHSCOPE_API_KEY }}
           LLM_DASHSCOPE_BASE_URL: ${{ vars.LLM_DASHSCOPE_BASE_URL }}
           LLM_DASHSCOPE_MODELS: ${{ vars.LLM_DASHSCOPE_MODELS }}
-        run: python -m scripts.mainboard_scan "$SESSION"
+        run: python -m scripts.mainboard_scan "$SESSION" --date "$REPLAY_DATE"

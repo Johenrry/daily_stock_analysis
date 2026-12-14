@@ -13,5 +13,6 @@ jinja2
 tzdata
 fake-useragent
 pydantic>=2
-exchange-calendars
+exchange-calendars>=4.13
+baostock>=0.9.4
 schedule

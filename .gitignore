@@ -19,6 +19,7 @@
 
 # Python
 __pycache__/
+.mainboard-cache/
 *.py[cod]
 *$py.class
 *.so

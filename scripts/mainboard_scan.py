@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
-from src.mainboard_rules import Rules, eligible, parse_quote, quality, technical
+from src.mainboard_rules import Quote, Rules, eligible, parse_quote, quality, technical
 
 
 def fetch(api, method, **params):
@@ -22,6 +22,7 @@ def fetch(api, method, **params):
 
 
 def quotes(codes, today, noon):
+    from data_provider.mainboard_free import sina_quotes
     from data_provider.tencent_fetcher import TencentFetcher, _QUOTE_ROW, _QUOTE_BATCH_SIZE
 
     client = TencentFetcher()
@@ -43,13 +44,20 @@ def quotes(codes, today, noon):
                         result[symbols[symbol]] = quote
             if any(symbols[key] in result for key in batch):
                 break
+        pending = [s for s in batch if symbols[s] not in result]
+        if pending:
+            try:
+                for symbol, quote in sina_quotes(pending, today, noon).items():
+                    result[symbols[symbol]] = quote
+            except requests.RequestException:
+                pass
         time.sleep(0.15)
     if len(result) < len(codes) * 0.95:
         raise RuntimeError("Insufficient fresh quotes")
     return result
 
 
-def scan(api, now, noon):
+def scan(api, now, noon, replay=False):
     day = now.strftime("%Y%m%d")
     cal = fetch(api, "trade_cal", exchange="SSE", is_open="1",
                 start_date=(now - timedelta(days=130)).strftime("%Y%m%d"),
@@ -61,7 +69,7 @@ def scan(api, now, noon):
         return None
     if noon and not 1130 <= now.hour * 100 + now.minute < 1300:
         raise RuntimeError("Outside lunch break")
-    if not noon and now.hour < 15:
+    if not replay and not noon and now.hour < 15:
         raise RuntimeError("Before close")
     stocks = fetch(api, "stock_basic", list_status="L", market="主板",
                    fields="ts_code,name,list_date")
@@ -70,10 +78,20 @@ def scan(api, now, noon):
              if eligible(r.ts_code, r.name) and r.list_date and r.list_date <= cutoff}
     if len(names) < 2000:
         raise RuntimeError("Incomplete mainboard universe")
-    live = quotes(names, day, noon)
+    live = {} if replay else quotes(names, day, noon)
+    from data_provider.mainboard_free import FreeMarket, histories
+    history = None
+    if isinstance(api, FreeMarket):
+        history = histories(days[-61:] if replay else days[-61:-1], sorted(names))
+    if replay:
+        current = history[day]
+        live = {r.ts_code: Quote(r.close, r.pre_close, r.open, r.vol, day + "150000")
+                for r in current.itertuples() if r.ts_code in names and r.vol > 0}
+        if len(live) < len(names) * 0.95:
+            raise RuntimeError("Insufficient replay data")
     frames = []
     for date in days[-61:-1]:
-        frame = fetch(api, "daily", trade_date=date,
+        frame = history[date] if history is not None else fetch(api, "daily", trade_date=date,
                       fields="ts_code,trade_date,close,pre_close,high,low,vol,amount")
         frame = frame[frame.ts_code.isin(live) & (frame.trade_date == date)]
         if frame.ts_code.duplicated().any() or len(frame) < len(live) * 0.95:
@@ -105,13 +123,15 @@ def scan(api, now, noon):
         if facts:
             hits.append(f"**{names[code]} {code}**　{q.price:.2f} 元（{q.stamp[8:10]}:{q.stamp[10:12]}）"
                         f"\n{facts}\n{signal}")
-    title = "午间观察 · 未收盘，待复核" if noon else "收盘确认"
+    if complete < len(live) * 0.85:
+        raise RuntimeError("Too few complete 60-day histories")
+    title = "历史回放 · 按当前上市名单，非实时信号" if replay else ("午间观察 · 未收盘，待复核" if noon else "收盘确认")
     summary = (f"**{day} 沪深主板 · {title}**\n基础池 {len(names)}，有效快照 {len(live)}，"
                f"完整60日历史 {complete}，通过 {len(hits)} 只。")
     if complete < len(names):
         summary += "\n停牌、快照过期或历史不足的股票未参加筛选。"
     if missing:
-        summary += f"\n⚠️ {missing} 只财报请求失败或为空，结果不完整，请检查 Tushare 权限。"
+        summary += f"\n⚠️ {missing} 只财报请求失败或为空，结果不完整。"
     elif not hits:
         summary += "\n有效数据范围内无符合全部条件的股票。"
     return summary, hits, missing
@@ -160,21 +180,100 @@ def deliver(result, send):
         raise RuntimeError("Incomplete financial coverage or delivery")
 
 
+def check_data(now):
+    from data_provider.mainboard_free import FreeMarket, east_history, sohu_history, ERRORS
+
+    day = now.strftime("%Y%m%d")
+    api = FreeMarket(day)
+    stocks = api.query("stock_basic")
+    codes = ["600519.SH", "000001.SZ"]
+    if len(stocks) < 2000 or not set(codes).issubset(set(stocks.ts_code)):
+        raise RuntimeError("Missing mainboard listings")
+    dates = sorted(d for d in api.query("trade_cal").cal_date if d < day)[-60:]
+    if len(dates) != 60:
+        raise RuntimeError("Incomplete calendar")
+    for delay in (0, 4, 10):
+        time.sleep(delay)
+        try:
+            frame = sohu_history(codes, dates)
+            if len(frame) == 120:
+                break
+        except ERRORS:
+            continue
+    else:
+        frame = pd.concat([east_history(code, dates) for code in codes])
+    lines = [f"主板名单 {len(stocks)} 条，历史日线截至 {dates[-1]}。"]
+    for code in codes:
+        bars = frame[frame.ts_code == code].sort_values("trade_date")
+        if bars.trade_date.tolist() != dates or not (bars.vol > 0).all():
+            raise RuntimeError("Incomplete sample history")
+        reports = fetch(api, "fina_indicator", ts_code=code)
+        report = reports[reports.ann_date < day].iloc[-1]
+        if not pd.notna(report.profit_dedt):
+            raise RuntimeError("No disclosed financials")
+        lines.append(f"{code} 收盘 {bars.iloc[-1].close:.2f} 元，财报期 {report.end_date}。")
+    if day in set(api.query("trade_cal").cal_date) and (now.hour >= 15 or 1130 <= now.hour * 100 + now.minute < 1300):
+        live = quotes(codes, day, now.hour < 13)
+        lines.append(f"当日快照通过 {len(live)} 只。")
+    else:
+        lines.append("当前不在午休或盘后，仅检测历史日线和财报。")
+    return "\n".join(lines)
+
+
+def diagnose(mode, now, send):
+    lines = ["沪深主板 · 配置自检"]
+    failed = []
+    if mode in ("test-all", "test-data"):
+        try:
+            lines.append(check_data(now))
+        except Exception as exc:
+            lines.append(f"免费数据检测失败（{type(exc).__name__}）")
+            failed.append("data")
+    if mode in ("test-all", "test-ai"):
+        note = explain("配置测试。只用中文简述假突破风险。")
+        if not note.startswith("百炼风险提示"):
+            failed.append("AI")
+        lines.append(note or "未配置百炼密钥或模型。")
+    if mode in ("test-feishu", "test-all"):
+        if not send("\n".join(lines + ["飞书测试消息。"])):
+            failed.append("Feishu")
+    print("\n".join(lines), flush=True)
+    if failed:
+        raise RuntimeError("Failed checks: " + ", ".join(failed))
+
+
 def main():
-    from data_provider.tushare_fetcher import _TushareHttpClient
+    from data_provider.mainboard_free import FreeMarket
     from src.config import get_config
     from src.notification_sender.feishu_sender import FeishuSender
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("session", choices=["noon", "close"])
+    parser.add_argument("session", choices=["noon", "close", "test-all", "test-data",
+                                            "test-feishu", "test-ai", "replay"])
+    parser.add_argument("--date", default="")
     args = parser.parse_args()
     config = get_config()
-    if not config.feishu_webhook_url:
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    if args.session not in ("test-data", "test-ai") and not config.feishu_webhook_url:
         raise RuntimeError("Missing FEISHU_WEBHOOK_URL")
     send = FeishuSender(config).send_to_feishu
+    if args.session.startswith("test-"):
+        diagnose(args.session, now, send)
+        return
+    replay = args.session == "replay"
+    if replay:
+        target = datetime.strptime(args.date, "%Y-%m-%d").date()
+        if not 1 <= (now.date() - target).days <= 180:
+            raise ValueError("Choose a completed trading date within the previous 180 days")
+        now = datetime.combine(target, datetime.min.time(), tzinfo=now.tzinfo)
     try:
-        api = _TushareHttpClient(os.environ["TUSHARE_TOKEN"], api_url="https://api.tushare.pro")
-        result = scan(api, datetime.now(ZoneInfo("Asia/Shanghai")), args.session == "noon")
+        api = FreeMarket(now.strftime("%Y%m%d"))
+        if os.getenv("MAINBOARD_USE_TUSHARE") == "true" and not replay:
+            from data_provider.tushare_fetcher import _TushareHttpClient
+            api = _TushareHttpClient(os.environ["TUSHARE_TOKEN"], api_url="https://api.tushare.pro")
+        result = scan(api, now, args.session == "noon", replay)
+        if replay and result is None:
+            raise RuntimeError("Replay date is not a trading day")
     except Exception as error:
         send("主板扫描失败，无法确认本期名单。请检查运行时段、行情覆盖和数据权限。")
         raise RuntimeError(f"Scan failed: {error if isinstance(error, RuntimeError) else type(error).__name__}") from None
