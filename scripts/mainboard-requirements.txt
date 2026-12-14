@@ -16,3 +16,9 @@ pydantic>=2
 exchange-calendars>=4.13
 baostock>=0.9.4
 schedule
+beautifulsoup4
+newspaper3k>=0.2.8
+lxml_html_clean
+tavily-python>=0.3
+tiktoken>=0.8,<0.12
+google-search-results

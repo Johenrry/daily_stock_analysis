@@ -7,7 +7,7 @@
 1. 确认默认分支包含 .github/workflows/mainboard.yml。不要将密钥写入文件。
 2. 打开 Settings → Secrets and variables → Actions。在 Repository secrets 填写 FEISHU_WEBHOOK_URL 和 STOCK_LIST。签名和关键词校验分别用 FEISHU_WEBHOOK_SECRET 和 FEISHU_WEBHOOK_KEYWORD。已有同名仓库密钥直接复用。
 3. 默认使用免费数据源，无需 Tushare 积分，已有 Token 可保留。仅主动设置仓库变量 MAINBOARD_USE_TUSHARE=true 时，午间和收盘改用原 Tushare 数据通道，需设置 TUSHARE_TOKEN 并具备相应权限。自检和回放仍走免费源。
-4. 可选百炼。Secrets 添加 LLM_DASHSCOPE_API_KEY。Variables 添加 LLM_DASHSCOPE_MODELS，填控制台可用的一个模型 ID，多个只用首个。LLM_DASHSCOPE_BASE_URL 选填，默认北京 https://dashscope.aliyuncs.com/compatible-mode/v1 ，新加坡填 https://dashscope-intl.aliyuncs.com/compatible-mode/v1 。密钥须匹配[地域和地址](https://help.aliyun.com/zh/model-studio/base-url)。仅使用支持 OpenAI 兼容 chat/completions 的模型。启用后将入选个股报告逐只发给模型，可能计费。模型只补充风险说明，超时或失败保留规则结果。
+4. 可选百炼。Secrets 添加 LLM_DASHSCOPE_API_KEY。Variables 添加 LLM_DASHSCOPE_MODELS，填控制台可用的模型 ID。LLM_DASHSCOPE_BASE_URL 选填，默认北京 https://dashscope.aliyuncs.com/compatible-mode/v1 ，新加坡填 https://dashscope-intl.aliyuncs.com/compatible-mode/v1 。密钥须匹配[地域和地址](https://help.aliyun.com/zh/model-studio/base-url)。使用支持 OpenAI 兼容 chat/completions 流式输出的文本模型。正式报告逐股调用，可能计费，超时或失败保留规则结果。
 5. 在 Actions 选择“A股智能选股与自选股分析” → Run workflow。默认 close 用于交易日 15 点后，午休选 noon。非交易日静默，时段错误或数据故障会尝试发出告警。自动触发按北京时间 11:40 和 15:30，排队与执行会推迟送达。午间延迟至开盘后不会使用下午的快照冒充午盘。停用可在工作流菜单选 Disable workflow。
 6. 本地验证用 Python 3.13，先执行 python -m pip install -r scripts/mainboard-requirements.txt，再执行 python -m unittest discover -s tests -p test_mainboard.py。实际运行需先设置环境变量，再执行 python -m scripts.mainboard_scan close，会发送飞书。
 
@@ -15,7 +15,15 @@
 
 STOCK_LIST 可只填一个六位代码，保留前导零。多只可填 `000001,600519`，也支持 `sz000001` 和 `600519.SH`。去重后按填写顺序汇总，排除创业板、科创板、北交所和其他非主板代码。未配置、无有效代码或个股停牌时第二条消息会提示原因，不自动添加示例股票。
 
-自选股不要求放量、符合推荐形态或财务达标。即使已进入推荐名单，也保留在自选股报告中。复用原项目 StockTrendAnalyzer 输出均线、趋势、MACD、RSI、支撑压力位，附涨跌幅、成交量对比和已披露的财务指标。午间为盘中观察。启用百炼时会将自选股分析汇总发给模型生成风险提示。不采集成本或持仓，不计算盈亏。自选股和推荐共用市场数据，整体扫描失败时发送故障提示。
+自选股不要求放量、符合推荐形态或财务达标。即使已进入推荐名单，也保留在自选股报告中。复用原项目 StockTrendAnalyzer 输出均线、趋势、MACD、RSI、支撑压力位，附涨跌幅、成交量对比和已披露的财务指标。午间为盘中观察。不采集成本或持仓，不计算盈亏。自选股和推荐共用市场数据，整体扫描失败时发送故障提示。
+
+## 新闻与深度研判
+
+正式 noon、close 会为有有效报价的自选股和推荐股分别查询新浪个股新闻、东方财富公告和研报。新闻和公告回看 7 天，机构研报回看 30 天，按实际检索时间截断。部分来源仅提供标题。每只股票显示最多 5 条带日期的原文链接。检索不全会提示，查不到新闻不能推断没有风险。
+
+原项目 SearchService 多维搜索支持选填仓库 Secrets 中的 TAVILY_API_KEYS、BOCHA_API_KEYS、BRAVE_API_KEYS、SERPAPI_API_KEYS、ANSPIRE_API_KEYS、MINIMAX_API_KEYS 或 SEARXNG_BASE_URLS。配置可用渠道后会补搜新闻、机构分析、风险、公告、业绩、行业，可能产生服务商费用。未配置这些渠道时仍可使用以上公开来源。A 股舆情来自新闻、公告和研报文本，原项目专供美股的社交平台数据不适用于 A 股。
+
+原项目 GeminiAnalyzer 经百炼 OpenAI 兼容渠道分析，NotificationService 生成个股策略报告。包含决策看板、舆情、技术和基本面、短中期情景、风险及策略检查等可用字段。筛选条件及规则目标不受模型影响。自选优先，重合股票复用分析。深度分析开始 20 分钟后不再启动新个股研判，其余仍显示行情和规则。每股资讯查询会涉及代码或名称，启用模型后会传入该股行情、财报、指标和资讯。模型可能重试，请注意用量。回放跳过实时资讯和模型，避免引入未来信息。
 
 ## 首次使用
 

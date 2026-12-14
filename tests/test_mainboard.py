@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+import os
 
 import pandas as pd
 
@@ -10,9 +11,51 @@ from scripts.mainboard_scan import deliver, diagnose, scan
 from data_provider import mainboard_free as free
 from src.mainboard_rules import Quote, Rules, eligible, parse_quote, quality, technical
 from src.mainboard_watch import watch_codes
+from src.mainboard_research import Research
+from src.analyzer import AnalysisResult
+from src.search_service import SearchResult, SearchResponse, SearchService
+from data_provider.mainboard_news import collect
 
 
 class TestMainboard(unittest.TestCase):
+    @patch("data_provider.mainboard_news._read")
+    def test_news_source_dates_and_deduplication(self, read):
+        service = Mock(is_available=True, format_intel_report=SearchService().format_intel_report)
+        a = SearchResult("样本公告", "来源", "https://example.org/a", "样本", "2026-12-14 10:00")
+        b = SearchResult("不应出现", "来源", "https://example.org/b", "样本", "2026-12-14 16:00")
+        c = SearchResult("过期新闻", "来源", "https://example.org/c", "样本", "2025-12-14")
+        read.return_value = [a, b, c]
+        service.search_comprehensive_intel.return_value = {"risk_check": SearchResponse("样本", [a], "样本")}
+        body, links, n = collect(service, "600519.SH", "样本", datetime(2026, 12, 14, 11, 40))
+        self.assertEqual(n, 1)
+        self.assertIn("样本公告", body)
+        self.assertIn("https://example.org/a", links)
+        self.assertNotIn("不应出现", body)
+        service.search_comprehensive_intel.assert_called_once_with("600519", "样本", max_searches=6)
+
+    @patch.dict(os.environ, {"LLM_DASHSCOPE_API_KEY": "test", "LLM_DASHSCOPE_MODELS": "sample"})
+    @patch("src.mainboard_research.get_search_service")
+    @patch("src.mainboard_research.collect")
+    @patch("src.mainboard_research.GeminiAnalyzer")
+    def test_research_delivery_and_failure(self, analyzer, collect_news, service):
+        collect_news.return_value = ("公告摘要", "新闻原文", 1)
+        analyzer.return_value.analyze.return_value = AnalysisResult(
+            code="600519", name="样本", sentiment_score=50, trend_prediction="震荡", operation_advice="观望",
+            analysis_summary="假设结论", market_sentiment="谨慎", short_term_outlook="震荡整理",
+            medium_term_outlook="等待确认", risk_warning="注意回撤",
+            dashboard={"battle_plan": {"action_checklist": ["验证量能"]}})
+        research = Research()
+        text = research("600519.SH", "样本", {}, "财报数据", "午间")
+        for field in ("新闻原文", "假设结论", "谨慎", "震荡整理", "等待确认", "验证量能", "注意回撤"):
+            self.assertIn(field, text)
+        self.assertIn("财报数据", analyzer.return_value.analyze.call_args.kwargs["analysis_context_pack_summary"])
+        self.assertEqual(analyzer.return_value.analyze.call_args.kwargs["news_context"], "公告摘要")
+        analyzer.return_value.analyze.side_effect = TimeoutError()
+        collect_news.side_effect = TimeoutError()
+        failed = research("000001.SZ", "样本", {}, "", "收盘")
+        self.assertIn("舆情暂不判断", failed)
+        self.assertIn("研判不可用", failed)
+
     def setUp(self):
         self.h = pd.DataFrame(dict(close=[10.] * 60, high=10.4, low=9.6, pre_close=10.,
                                    vol=100., amount=120000.))
@@ -159,10 +202,9 @@ class TestMainboard(unittest.TestCase):
             diagnose("test-all", datetime.now(), send)
         send.assert_called_once()
 
-    @patch("scripts.mainboard_scan.explain", return_value="模拟风险提示")
     @patch("scripts.mainboard_scan.quotes")
     @patch("scripts.mainboard_scan.fetch")
-    def test_full_scan(self, fetch, quotes, explain):
+    def test_full_scan(self, fetch, quotes):
         codes = [f"{n:06}.SZ" for n in range(1, 2001)]
         quiet = Quote(10., 10., 10., 120., self.q.stamp)
         quotes.return_value = {code: self.q if i < 2 else quiet for i, code in enumerate(codes)}
@@ -183,10 +225,15 @@ class TestMainboard(unittest.TestCase):
                                      debt_to_assets=45., profit_dedt=100.))
 
         fetch.side_effect = fixture
+        research = Mock(return_value="模拟深度研判")
         summary, hits, missing, watch = scan(None, datetime(2026, 12, 14, 15, 30), False,
-                                             stock_list="000003,300750,688001")
+                                             stock_list="000003,300750,688001,000001", research=research)
+        self.assertEqual(research.call_count, 2)
+        self.assertIn("模拟深度研判", hits[0])
+        self.assertIn("trend_analysis", research.call_args.args[2])
+        self.assertEqual(research.call_args.args[2]["today"]["volume"], 20000)
         report = "\n".join(watch)
-        for value in ("我的自选股", "000003.SZ", "MA60", "MACD", "RSI", "ROE 1.0%", "模拟风险提示"):
+        for value in ("我的自选股", "000003.SZ", "MA60", "MACD", "RSI", "ROE 1.0%", "模拟深度研判"):
             self.assertIn(value, report)
         for value in ("300750", "688001", "持仓", "盈亏"):
             self.assertNotIn(value, report)

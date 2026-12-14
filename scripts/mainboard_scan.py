@@ -58,7 +58,7 @@ def quotes(codes, today, noon):
     return result
 
 
-def scan(api, now, noon, replay=False, stock_list=""):
+def scan(api, now, noon, replay=False, stock_list="", *, research=None):
     day = now.strftime("%Y%m%d")
     cal = fetch(api, "trade_cal", exchange="SSE", is_open="1",
                 start_date=(now - timedelta(days=130)).strftime("%Y%m%d"),
@@ -103,7 +103,7 @@ def scan(api, now, noon, replay=False, stock_list=""):
             raise RuntimeError("Incomplete history")
         frames.append(frame)
     rules = Rules()
-    hits = []
+    picks = {}
     missing = 0
     complete = 0
     groups = pd.concat(frames).groupby("ts_code")
@@ -136,22 +136,42 @@ def scan(api, now, noon, replay=False, stock_list=""):
             continue
         facts = quality(reports, day, rules)
         if facts:
-            hits.append(f"**{names[code]} {code}**　{q.price:.2f} 元（{q.stamp[8:10]}:{q.stamp[10:12]}）"
-                        f"\n{facts}\n{signal}")
+            picks[code] = (f"**{names[code]} {code}**　{q.price:.2f} 元（{q.stamp[8:10]}:{q.stamp[10:12]}）"
+                           f"\n{facts}\n{signal}")
     active = len(names.keys() & live.keys())
     if complete < active * 0.85:
         raise RuntimeError("Too few complete 60-day histories")
     title = "历史回放 · 按当前上市名单，非实时信号" if replay else ("午间观察 · 未收盘，待复核" if noon else "收盘确认")
     summary = (f"## 主板推荐 · {title}\n{day}　基础池 {len(names)}，有效快照 {active}，"
-               f"完整60日历史 {complete}，通过 {len(hits)} 只。")
+               f"完整60日历史 {complete}，通过 {len(picks)} 只。")
     if complete < len(names):
         summary += "\n停牌、快照过期或历史不足的股票未参加筛选。"
     if missing:
         summary += f"\n⚠️ {missing} 只财报请求失败或为空，结果不完整。"
-    elif not hits:
+    elif not picks:
         summary += "\n有效数据范围内无符合全部条件的股票。"
     watch = [f"## 我的自选股 · {title}\n{day}　沪深主板自选 {len(watched)} 只"]
-    watch_analysis = []
+    if replay:
+        notice = "回放仅使用历史行情和财报，跳过实时新闻及 AI 研判。"
+        summary += "\n" + notice
+        watch.append(notice)
+
+    def analyze(code):
+        bars = groups.get_group(code) if code in groups.groups else None
+        context = {}
+        item = describe(code, listed[code], live.get(code), bars,
+                        report_for(code, private=True) if code in live else None, day, context=context)
+        detail = ""
+        if research and not replay and code in live:
+            facts = item + "\n" + picks.get(code, "")
+            try:
+                detail = research(code, listed[code], context, facts, title)
+            except Exception as exc:
+                print(f"Research skipped: {type(exc).__name__}", flush=True)
+                detail = "深度研判服务异常，保留已核实数据。"
+        return item, detail
+
+    details = {}
     if skipped:
         watch.append(f"已忽略 {skipped} 个非沪深主板或格式不符的代码。")
     if not watched:
@@ -161,18 +181,18 @@ def scan(api, now, noon, replay=False, stock_list=""):
             watch.append(f"{code}　未在当期上市名单中找到。")
             continue
         try:
-            bars = groups.get_group(code) if code in groups.groups else None
-            item = describe(code, listed[code], live.get(code), bars,
-                            report_for(code, private=True) if code in live else None, day)
-            watch.append(item)
-            if code in live:
-                watch_analysis.append(item)
+            item, details[code] = analyze(code)
+            watch.append((item + "\n\n" + details[code]).strip())
         except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
             watch.append(f"{code}　数据异常，无法生成该股分析。")
-    if watch_analysis:
-        note = explain(title + "\n" + "\n\n".join(watch_analysis))
-        if note:
-            watch.append(note)
+    hits = []
+    for code, entry in picks.items():
+        if code not in details and research and not replay:
+            try:
+                _, details[code] = analyze(code)
+            except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+                details[code] = "暂时无法生成该股深度报告。"
+        hits.append((entry + "\n\n" + details.get(code, "")).strip())
     return summary, hits, missing, watch
 
 
@@ -203,11 +223,7 @@ def explain(text):
 def deliver(result, send):
     summary, hits, missing, watch = result
     failed = False
-    deadline = time.monotonic() + 240
-    parts = [summary]
-    for hit in hits:
-        note = explain(summary + "\n" + hit) if time.monotonic() < deadline else "百炼解读超时，保留规则报告。"
-        parts.append((hit + "\n" + note).strip())
+    parts = [summary, *hits]
     if hits:
         parts.append("目标按区间高度推算，无到达保证。注意假突破及回撤风险。")
     # FeishuSender 按实际请求字节数处理超长消息，不再固定每五只分页。
@@ -222,6 +238,8 @@ def deliver(result, send):
 
 def check_data(now):
     from data_provider.mainboard_free import FreeMarket, east_history, sohu_history, ERRORS
+    from data_provider.mainboard_news import collect
+    from src.search_service import SearchService
 
     day = now.strftime("%Y%m%d")
     api = FreeMarket(day)
@@ -257,6 +275,11 @@ def check_data(now):
         lines.append(f"当日快照通过 {len(live)} 只。")
     else:
         lines.append("当前不在午休或盘后，仅检测历史日线和财报。")
+    try:
+        _, _, count = collect(SearchService(), codes[0], "贵州茅台", now)
+        lines.append(f"公开新闻、公告和研报样本共 {count} 条。")
+    except Exception:
+        lines.append("公开资讯样本暂不可用，正式扫描仍保留行情和财报。")
     return "\n".join(lines)
 
 
@@ -286,12 +309,18 @@ def main():
     from data_provider.mainboard_free import FreeMarket
     from src.config import get_config
     from src.notification_sender.feishu_sender import FeishuSender
+    from src.mainboard_research import Research
 
     parser = argparse.ArgumentParser()
     parser.add_argument("session", choices=["noon", "close", "test-all", "test-data",
                                             "test-feishu", "test-ai", "replay"])
     parser.add_argument("--date", default="")
     args = parser.parse_args()
+    if os.getenv("LLM_DASHSCOPE_API_KEY") and os.getenv("LLM_DASHSCOPE_MODELS"):
+        os.environ["LLM_CHANNELS"] = "dashscope"
+        os.environ["LLM_DASHSCOPE_PROTOCOL"] = "openai"
+        if not os.getenv("LLM_DASHSCOPE_BASE_URL"):
+            os.environ["LLM_DASHSCOPE_BASE_URL"] = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     config = get_config()
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     if args.session not in ("test-data", "test-ai") and not config.feishu_webhook_url:
@@ -311,7 +340,8 @@ def main():
         if os.getenv("MAINBOARD_USE_TUSHARE") == "true" and not replay:
             from data_provider.tushare_fetcher import _TushareHttpClient
             api = _TushareHttpClient(os.environ["TUSHARE_TOKEN"], api_url="https://api.tushare.pro")
-        result = scan(api, now, args.session == "noon", replay, os.getenv("STOCK_LIST", ""))
+        result = scan(api, now, args.session == "noon", replay, os.getenv("STOCK_LIST", ""),
+                      research=Research() if not replay else None)
         if replay and result is None:
             raise RuntimeError("Replay date is not a trading day")
     except Exception as error:

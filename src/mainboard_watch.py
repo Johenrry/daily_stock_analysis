@@ -51,11 +51,16 @@ def levels(values):
     return "、".join(dict.fromkeys(f"{v:.2f}" for v in values)) or "暂未识别"
 
 
-def describe(code, name, quote, history, reports, day):
+def describe(code, name, quote, history, reports, day, *, context=None):
     title = f"**{name} {code}**"
     if not quote:
         return title + "　无有效快照，可能停牌或行情延迟。"
     change = (quote.price / quote.previous - 1) * 100
+    if context is not None:
+        context.update(code=code[:6], stock_name=name, date=str(pd.Timestamp(day).date()),
+                       yesterday={"close": quote.previous},
+                       today=dict(open=quote.opening, close=quote.price, high=quote.high, low=quote.low,
+                                  pct_chg=round(change, 2), volume=quote.volume * 100))
     parts = [f"{title}　{quote.price:.2f} 元（{change:+.2f}%）"
              f"　{quote.stamp[8:10]}:{quote.stamp[10:12]}"]
     if history is None or len(history) != 60:
@@ -72,6 +77,9 @@ def describe(code, name, quote, history, reports, day):
                                  "volume": values[:, 4]})
             data.loc[len(data)] = [day, quote.price, quote.high, quote.low, quote.volume]
             trend = StockTrendAnalyzer().analyze(data, code)
+            if context is not None:
+                context.update(trend_analysis=trend.to_dict(), ma_status=trend.ma_alignment)
+                context["today"].update({k: round(getattr(trend, k), 2) for k in ("ma5", "ma10", "ma20", "ma60")})
             v20, v30 = (quote.volume / values[-n:, 4].mean() for n in (20, 30))
             parts.extend([
                 f"趋势 {trend.trend_status.value}　成交量为前20日均量 {v20:.2f} 倍、前30日 {v30:.2f} 倍",
