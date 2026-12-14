@@ -14,11 +14,15 @@ LongbridgeFetcher - 长桥兜底数据源 (Priority 5)
 3. 懒加载 QuoteContext，首次调用时才建立连接
 4. static_info 进程内短缓存，减少重复请求（默认 24h，可调；见 LONGBRIDGE_STATIC_INFO_TTL_SECONDS）
 
-凭证：`LONGBRIDGE_APP_KEY` / `LONGBRIDGE_APP_SECRET` / `LONGBRIDGE_ACCESS_TOKEN`。
+凭证：优先使用 `LONGBRIDGE_OAUTH_CLIENT_ID` + SDK token 缓存（OAuth 2.0）；
+Legacy API Key 三件套（`LONGBRIDGE_APP_KEY` / `LONGBRIDGE_APP_SECRET` / `LONGBRIDGE_ACCESS_TOKEN`）仍兼容。
 可选：`LONGBRIDGE_STATIC_INFO_TTL_SECONDS`；SDK `language` 取自 `REPORT_LANGUAGE`，`log_path` 为 `{LOG_DIR}/longbridge_sdk.log`；
 `LONGBRIDGE_HTTP_URL` / `LONGBRIDGE_QUOTE_WS_URL` / `LONGBRIDGE_TRADE_WS_URL` / `LONGBRIDGE_REGION` （见官方文档默认值）。
 """
 
+import base64
+import binascii
+import json
 import logging
 import os
 import time
@@ -103,7 +107,7 @@ def _sanitize_longbridge_env() -> None:
         val = os.environ.get(key)
         if val is not None and val.strip() == "":
             del os.environ[key]
-            logger.debug("[Longbridge] 删除空环境变量 %s", key)
+            logger.debug("[Longbridge] Removed empty environment variable %s", key)
 
     # App default: quiet (false). Matches README / docs/full-guide / .env.example; SDK alone may default verbose.
     if "LONGBRIDGE_PRINT_QUOTE_PACKAGES" not in os.environ:
@@ -115,7 +119,7 @@ def _sanitize_longbridge_env() -> None:
             p = Path(log_dir).expanduser()
             p.mkdir(parents=True, exist_ok=True)
             os.environ["LONGBRIDGE_LOG_PATH"] = str(p / "longbridge_sdk.log")
-            logger.debug("[Longbridge] 设置 LONGBRIDGE_LOG_PATH=%s",
+            logger.debug("[Longbridge] Set LONGBRIDGE_LOG_PATH=%s",
                          os.environ["LONGBRIDGE_LOG_PATH"])
         except Exception:
             pass
@@ -124,7 +128,7 @@ def _sanitize_longbridge_env() -> None:
     if region:
         if not os.environ.get("LONGPORT_REGION"):
             os.environ["LONGPORT_REGION"] = region
-            logger.debug("[Longbridge] 同步 LONGPORT_REGION=%s", region)
+            logger.debug("[Longbridge] Synced LONGPORT_REGION=%s", region)
 
         urls = _REGION_URL_MAP.get(region, {})
         for env_name, default_url in (
@@ -134,7 +138,7 @@ def _sanitize_longbridge_env() -> None:
         ):
             if default_url and not os.environ.get(env_name):
                 os.environ[env_name] = default_url
-                logger.debug("[Longbridge] 根据 REGION=%s 设置 %s=%s",
+                logger.debug("[Longbridge] Based on REGION=%s, set %s=%s",
                              region, env_name, default_url)
 
 
@@ -212,19 +216,172 @@ def _longbridge_config_kwargs() -> Dict[str, Any]:
     return kw
 
 
+def _clean_optional(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned or None
+
+
+def _oauth_token_cache_path(client_id: str) -> Path:
+    return Path.home() / ".longbridge" / "openapi" / "tokens" / client_id
+
+
+def _restore_oauth_token_cache_from_env(client_id: str) -> bool:
+    """Restore the SDK OAuth token cache from a GitHub Actions/Docker secret.
+
+    The Longbridge SDK expects its OAuth token cache at
+    ``~/.longbridge/openapi/tokens/<client_id>``.  In headless environments the
+    file can be provided as base64 through ``LONGBRIDGE_OAUTH_TOKEN_CACHE_B64``.
+    If an env cache is supplied and differs from the existing file, treat the
+    env value as the operator-provided recovery source for headless runs.
+    """
+    raw = os.getenv("LONGBRIDGE_OAUTH_TOKEN_CACHE_B64")
+    if not raw:
+        return False
+
+    try:
+        payload = base64.b64decode("".join(raw.split()), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        logger.warning("[Longbridge] OAuth token cache base64 decode failed: %s", exc)
+        return False
+
+    if not payload:
+        logger.warning("[Longbridge] OAuth token cache base64 is empty, skipping restore")
+        return False
+
+    token_cache = _oauth_token_cache_path(client_id)
+    if token_cache.exists():
+        try:
+            if token_cache.read_bytes() == payload:
+                logger.debug(
+                    "[Longbridge] OAuth token cache already matches env secret, skipping restore: %s",
+                    token_cache,
+                )
+                return False
+        except OSError as exc:
+            logger.warning(
+                "[Longbridge] Failed to read existing OAuth token cache, will overwrite with env secret: %s",
+                exc,
+            )
+
+    try:
+        token_cache.parent.mkdir(parents=True, exist_ok=True)
+        token_cache.write_bytes(payload)
+        token_cache.chmod(0o600)
+        logger.info("[Longbridge] Restored OAuth token cache from LONGBRIDGE_OAUTH_TOKEN_CACHE_B64")
+        return True
+    except Exception as exc:
+        logger.warning("[Longbridge] Failed to write OAuth token cache: %s", exc)
+        return False
+
+
+def _is_valid_oauth_cache_file(token_cache: Path) -> bool:
+    """Basic health check for SDK token cache content.
+
+    We avoid attempting interactive OAuth flows when the cache is missing or
+    malformed, so headless jobs fail explicitly instead of hanging for manual
+    re-authorization.
+    """
+    if not token_cache.exists():
+        return False
+
+    try:
+        raw = token_cache.read_bytes()
+    except OSError as exc:
+        logger.warning("[Longbridge] Failed to read OAuth token cache: %s", exc)
+        return False
+
+    if not raw.strip():
+        logger.warning("[Longbridge] OAuth token cache file is empty: %s", token_cache)
+        return False
+
+    try:
+        payload = raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        logger.warning("[Longbridge] OAuth token cache is not valid UTF-8 text: %s", exc)
+        return False
+
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        logger.warning("[Longbridge] OAuth token cache is not valid JSON: %s", exc)
+        return False
+
+    if not isinstance(data, dict) or not data:
+        logger.warning("[Longbridge] OAuth token cache is empty or has unexpected format: %s", token_cache)
+        return False
+
+    return True
+
+
+def _oauth_reauth_not_supported(url: str) -> None:
+    raise RuntimeError(
+        f"OAuth token 缓存已失效或缺失，当前为无头运行不支持打开授权页面，请重建 LONGBRIDGE_OAUTH_TOKEN_CACHE_B64: {url}"
+    )
+
+
+def _oauth_sdk_unavailable_error() -> RuntimeError:
+    return RuntimeError(
+        "当前安装的 longbridge SDK 不支持 OAuth 2.0（缺少 OAuthBuilder/Config.from_oauth）。"
+        "请在支持该 SDK 版本的平台安装 longbridge>=4.0.0，或继续使用 Legacy 三件套。"
+    )
+
+
+def _longbridge_credentials(config: Any = None) -> Dict[str, Optional[str]]:
+    """Collect Longbridge auth inputs from Config/env without exposing secrets."""
+    app_key = _clean_optional(getattr(config, "longbridge_app_key", None))
+    app_secret = _clean_optional(getattr(config, "longbridge_app_secret", None))
+    access_token = _clean_optional(getattr(config, "longbridge_access_token", None))
+    oauth_client_id = _clean_optional(getattr(config, "longbridge_oauth_client_id", None))
+
+    app_key = app_key or _clean_optional(os.getenv("LONGBRIDGE_APP_KEY"))
+    app_secret = app_secret or _clean_optional(os.getenv("LONGBRIDGE_APP_SECRET"))
+    access_token = access_token or _clean_optional(os.getenv("LONGBRIDGE_ACCESS_TOKEN"))
+    oauth_client_id = oauth_client_id or _clean_optional(os.getenv("LONGBRIDGE_OAUTH_CLIENT_ID"))
+
+    # Some Longbridge pages label the OAuth public client id as "App Key".
+    # Use it as a compatibility alias only when no Legacy access token exists.
+    if not oauth_client_id and app_key and not access_token:
+        oauth_client_id = app_key
+
+    return {
+        "app_key": app_key,
+        "app_secret": app_secret,
+        "access_token": access_token,
+        "oauth_client_id": oauth_client_id,
+    }
+
+
+def _has_legacy_credentials(creds: Dict[str, Optional[str]]) -> bool:
+    return bool(creds.get("app_key") and creds.get("app_secret") and creds.get("access_token"))
+
+
+def _has_oauth_credentials(creds: Dict[str, Optional[str]]) -> bool:
+    return bool(creds.get("oauth_client_id"))
+
+
 def _is_us_code(stock_code: str) -> bool:
     normalized = stock_code.strip().upper()
     return is_us_stock_code(normalized) or is_us_index_code(normalized)
 
 
 def _is_hk_code(stock_code: str) -> bool:
+    """
+    判定是否为港股代码，与 ``data_provider.base._is_hk_market`` 的市场契约一致：
+    支持 ``.HK`` 后缀、``HK00700`` 前缀形式，以及 4-5 位纯数字裸码（港股
+    普通股为 4 位如 ``0001`` 长和、``0941`` 中国移动；最多 5 位）。
+
+    Note: 4 位裸数字与 A 股不冲突——A 股 ETF/股票均为 6 位。
+    """
     normalized = (stock_code or "").strip().upper()
     if normalized.startswith("HK"):
         digits = normalized[2:]
         return digits.isdigit() and 1 <= len(digits) <= 5
     if normalized.endswith(".HK"):
-        return True
-    if normalized.isdigit() and len(normalized) == 5:
+        base = normalized[:-3]
+        return base.isdigit() and 1 <= len(base) <= 5
+    if normalized.isdigit() and 4 <= len(normalized) <= 5:
         return True
     return False
 
@@ -305,7 +462,7 @@ class LongbridgeFetcher(BaseFetcher):
             return
         self._cooldown_until = time.time() + cooldown_seconds
         logger.warning(
-            "[Longbridge] 检测到连接异常，进入 %ss 冷却期以避免频繁重连: %s",
+            "[Longbridge] Connection error detected, entering %ss cooldown to avoid frequent reconnects: %s",
             cooldown_seconds,
             exc,
         )
@@ -316,7 +473,7 @@ class LongbridgeFetcher(BaseFetcher):
             return False
         if self._cooldown_until > time.time():
             logger.debug(
-                "[Longbridge] %s 冷却中，暂时跳过请求，剩余 %.1fs",
+                "[Longbridge] %s is in cooldown, skipping request temporarily (%.1fs remaining)",
                 capability or "request",
                 self._cooldown_until - time.time(),
             )
@@ -326,25 +483,22 @@ class LongbridgeFetcher(BaseFetcher):
         return True
 
     def _is_available(self) -> bool:
-        """Check if Longbridge credentials are configured."""
+        """Check if Longbridge credentials are configured (OAuth or Legacy)."""
         if self._available is not None:
             return self._available
         try:
             from src.config import get_config
-            config = get_config()
-            has_creds = bool(
-                config.longbridge_app_key
-                and config.longbridge_app_secret
-                and config.longbridge_access_token
-            )
+            creds = _longbridge_credentials(get_config())
         except Exception:
-            has_creds = bool(
-                os.getenv("LONGBRIDGE_APP_KEY")
-                and os.getenv("LONGBRIDGE_APP_SECRET")
-                and os.getenv("LONGBRIDGE_ACCESS_TOKEN")
-            )
-        self._available = has_creds
-        return has_creds
+            creds = _longbridge_credentials()
+        self._available = _has_legacy_credentials(creds) or _has_oauth_credentials(creds)
+        return self._available
+
+    @staticmethod
+    def has_configured_credentials(config: Any = None) -> bool:
+        """Return True when runtime config can attempt Longbridge auth."""
+        creds = _longbridge_credentials(config)
+        return _has_legacy_credentials(creds) or _has_oauth_credentials(creds)
 
     def _get_ctx(self):
         """Lazy-init the QuoteContext (thread-safe)."""
@@ -361,17 +515,19 @@ class LongbridgeFetcher(BaseFetcher):
                 # ── 1. Clean up empty URL env vars & apply REGION mapping ──
                 _sanitize_longbridge_env()
 
-                # ── 2. Ensure credentials are available in env ──
+                # ── 2. Collect credentials and mirror Legacy values to env ──
                 try:
                     from src.config import get_config
                     app_config = get_config()
-                    app_key = app_config.longbridge_app_key
-                    app_secret = app_config.longbridge_app_secret
-                    access_token = app_config.longbridge_access_token
                 except Exception:
-                    app_key = os.getenv("LONGBRIDGE_APP_KEY")
-                    app_secret = os.getenv("LONGBRIDGE_APP_SECRET")
-                    access_token = os.getenv("LONGBRIDGE_ACCESS_TOKEN")
+                    app_config = None
+
+                creds = _longbridge_credentials(app_config)
+                app_key = creds["app_key"]
+                app_secret = creds["app_secret"]
+                access_token = creds["access_token"]
+                oauth_client_id = creds["oauth_client_id"]
+                has_legacy = _has_legacy_credentials(creds)
 
                 for k, v in {
                     "LONGBRIDGE_APP_KEY": app_key,
@@ -380,41 +536,89 @@ class LongbridgeFetcher(BaseFetcher):
                 }.items():
                     if v and not os.environ.get(k):
                         os.environ[k] = v
+                if oauth_client_id and not os.environ.get("LONGBRIDGE_OAUTH_CLIENT_ID"):
+                    os.environ["LONGBRIDGE_OAUTH_CLIENT_ID"] = oauth_client_id
 
                 # ── 3. Build Config ──
                 extra_kw = _longbridge_config_kwargs()
                 lb_config = None
+                oauth_error: Optional[Exception] = None
 
-                # Prefer from_apikey_env() — reads all LONGBRIDGE_* env vars
-                # (credentials + URLs + options) including .env files.
-                # Available in longbridge >= 4.x.  from_env() only exists on
-                # the unreleased master branch.
-                for factory_name in ("from_apikey_env", "from_env"):
-                    factory = getattr(Config, factory_name, None)
-                    if factory is None:
-                        continue
-                    try:
-                        lb_config = factory()
-                        logger.info("[Longbridge] Config.%s() 成功", factory_name)
-                        break
-                    except Exception as e:
-                        logger.debug(
-                            "[Longbridge] Config.%s() 失败: %s", factory_name, e
+                if oauth_client_id:
+                    token_cache = _oauth_token_cache_path(oauth_client_id)
+                    _restore_oauth_token_cache_from_env(oauth_client_id)
+
+                    if _is_valid_oauth_cache_file(token_cache):
+                        try:
+                            from longbridge.openapi import OAuthBuilder
+
+                            oauth = OAuthBuilder(oauth_client_id).build(
+                                _oauth_reauth_not_supported,
+                            )
+                            from_oauth = getattr(Config, "from_oauth", None)
+                            if from_oauth is None:
+                                raise AttributeError("Config.from_oauth")
+                            lb_config = from_oauth(oauth)
+                            logger.info("[Longbridge] Config.from_oauth() created successfully")
+                        except (ImportError, AttributeError):
+                            oauth_error = _oauth_sdk_unavailable_error()
+                            logger.warning("[Longbridge] OAuth SDK unavailable: %s", oauth_error)
+                        except Exception as exc:
+                            oauth_error = exc
+                            logger.warning("[Longbridge] OAuth initialization failed: %s", exc)
+                    elif token_cache.exists():
+                        logger.warning(
+                            "[Longbridge] Invalid OAuth token cache, interactive renewal rejected: %s. "
+                            "Please run scripts/generate_longbridge_oauth_token.py to rebuild cache.",
+                            token_cache,
+                        )
+                    else:
+                        logger.warning(
+                            "[Longbridge] OAuth client is configured, but token cache does not exist: %s. "
+                            "Please run scripts/generate_longbridge_oauth_token.py to generate cache; "
+                            "GitHub Actions/Docker can provide LONGBRIDGE_OAUTH_TOKEN_CACHE_B64.",
+                            token_cache,
                         )
 
-                if lb_config is None:
+                if lb_config is None and has_legacy:
+                    # Legacy fallback is allowed only when the full non-empty
+                    # three-piece credential exists; this keeps OAuth-only
+                    # failures from being rewritten as API-key failures.
+                    for factory_name in ("from_apikey_env", "from_env"):
+                        factory = getattr(Config, factory_name, None)
+                        if factory is None:
+                            continue
+                        try:
+                            lb_config = factory()
+                            logger.info("[Longbridge] Config.%s() succeeded", factory_name)
+                            break
+                        except Exception as e:
+                            logger.debug(
+                                "[Longbridge] Config.%s() failed: %s", factory_name, e
+                            )
+
+                if lb_config is None and has_legacy:
                     lb_config = Config.from_apikey(
                         app_key,
                         app_secret,
                         access_token,
                         **extra_kw,
                     )
-                    logger.info("[Longbridge] Config.from_apikey() 创建成功")
+                    logger.info("[Longbridge] Config.from_apikey() created successfully")
+                elif lb_config is None:
+                    reason = (
+                        f"OAuth initialization failed: {oauth_error}"
+                        if oauth_error
+                        else "No available OAuth token cache found and incomplete Legacy credential trio"
+                    )
+                    logger.warning("[Longbridge] Authentication config not established: %s", reason)
+                    self._available = False
+                    return None
 
                 # Diagnostic logging
                 region = os.getenv("LONGBRIDGE_REGION") or os.getenv("LONGPORT_REGION") or "(auto)"
                 logger.info(
-                    "[Longbridge] 配置: region=%s, http=%s, quote_ws=%s",
+                    "[Longbridge] Config: region=%s, http=%s, quote_ws=%s",
                     region,
                     os.getenv("LONGBRIDGE_HTTP_URL", "(default)"),
                     os.getenv("LONGBRIDGE_QUOTE_WS_URL", "(default)"),
@@ -422,10 +626,10 @@ class LongbridgeFetcher(BaseFetcher):
 
                 self._config = lb_config
                 self._ctx = QuoteContext(lb_config)
-                logger.info("[Longbridge] QuoteContext 初始化成功")
+                logger.info("[Longbridge] QuoteContext initialized successfully")
                 return self._ctx
             except Exception as e:
-                logger.warning("[Longbridge] QuoteContext 初始化失败: %s", e)
+                logger.warning("[Longbridge] QuoteContext initialization failed: %s", e)
                 self._available = False
                 return None
 
@@ -455,7 +659,7 @@ class LongbridgeFetcher(BaseFetcher):
                         self._static_cache[symbol] = (info, now)
                 return info
         except Exception as e:
-            logger.debug(f"[Longbridge] static_info({symbol}) 失败: {e}")
+            logger.debug(f"[Longbridge] static_info({symbol}) failed: {e}")
             if self._is_connection_error(e):
                 self._mark_connection_cooldown(e)
         return None
@@ -503,13 +707,18 @@ class LongbridgeFetcher(BaseFetcher):
         try:
             from longbridge.openapi import Period, AdjustType
 
+            # history_candlesticks_by_offset 使用 keyword args 确保跨 SDK 版本兼容:
+            # 0.2.74 (Linux) 与 4.x (Windows/macOS/Python>=3.12) 的
+            # positional 签名存在差异 (0.2.74: forward, time, count; 4.x: forward, count, time)，
+            # keyword args 不受顺序影响。
+            # forward=False → 从 time 起向过去取; time 为基准时间; count 为根数。
             candles = ctx.history_candlesticks_by_offset(
-                symbol,
-                Period.Day,
-                AdjustType.NoAdjust,
-                False,
-                6,
-                datetime.now(),
+                symbol=symbol,
+                period=Period.Day,
+                adjust_type=AdjustType.NoAdjust,
+                forward=False,
+                time=datetime.now(),
+                count=6,
             )
             if not candles or len(candles) < 2:
                 return None
@@ -530,7 +739,7 @@ class LongbridgeFetcher(BaseFetcher):
 
             return round(today_volume / avg_vol, 2)
         except Exception as e:
-            logger.debug(f"[Longbridge] 计算量比失败({symbol}): {e}")
+            logger.debug(f"[Longbridge] Failed to compute volume ratio ({symbol}): {e}")
             return None
 
     # ------------------------------------------------------------------
@@ -544,7 +753,7 @@ class LongbridgeFetcher(BaseFetcher):
 
         symbol = _to_longbridge_symbol(stock_code)
         if symbol is None:
-            logger.debug(f"[Longbridge] 无法转换代码: {stock_code}")
+            logger.debug(f"[Longbridge] Failed to convert symbol: {stock_code}")
             return None
 
         ctx = self._get_ctx()
@@ -557,7 +766,7 @@ class LongbridgeFetcher(BaseFetcher):
                 return None
             q = quotes[0]
         except Exception as e:
-            logger.info(f"[Longbridge] quote({symbol}) 失败: {e}")
+            logger.info(f"[Longbridge] quote({symbol}) failed: {e}")
             if self._is_connection_error(e):
                 self._mark_connection_cooldown(e)
             return None
@@ -606,7 +815,7 @@ class LongbridgeFetcher(BaseFetcher):
                 turnover_rate = round(volume / shares_for_turnover * 100, 4)
             elif volume > 0:
                 logger.debug(
-                    "[Longbridge] %s 无法计算换手率: volume=%s circulating=%s total_shares=%s",
+                    "[Longbridge] %s cannot compute turnover rate: volume=%s circulating=%s total_shares=%s",
                     symbol,
                     volume,
                     circulating,
@@ -653,8 +862,8 @@ class LongbridgeFetcher(BaseFetcher):
         )
 
         logger.info(
-            f"[Longbridge] {symbol} 行情获取成功: "
-            f"价格={price}, 量比={volume_ratio}, 换手率={turnover_rate}"
+            f"[Longbridge] {symbol} quote fetched successfully: "
+            f"price={price}, volume_ratio={volume_ratio}, turnover_rate={turnover_rate}"
         )
         return quote
 
@@ -708,31 +917,59 @@ class LongbridgeFetcher(BaseFetcher):
             else:
                 dt = datetime.fromtimestamp(int(ts)).date()
 
+            raw_vol = getattr(c, "volume", None)
+            date_str = dt.strftime("%Y-%m-%d")
             rows.append({
-                "date": dt.strftime("%Y-%m-%d"),
+                "date": date_str,
                 "open": safe_float(getattr(c, "open", None)),
                 "high": safe_float(getattr(c, "high", None)),
                 "low": safe_float(getattr(c, "low", None)),
                 "close": safe_float(getattr(c, "close", None)),
-                "volume": int(getattr(c, "volume", 0) or 0),
+                "volume": int(raw_vol) if raw_vol is not None else 0,
                 "turnover": safe_float(getattr(c, "turnover", None)),
+                "_volume_missing": raw_vol is None,
             })
 
-        return pd.DataFrame(rows)
+        out_df = pd.DataFrame(rows)
+        if not out_df.empty and "_volume_missing" in out_df.columns:
+            missing_vol_dates = frozenset(
+                out_df.loc[out_df["_volume_missing"], "date"].astype(str).tolist()
+            )
+            out_df = out_df.drop(columns=["_volume_missing"])
+            if missing_vol_dates:
+                out_df.attrs["volume_missing_dates"] = missing_vol_dates
+        return out_df
 
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         """Normalize column names to standard format."""
         if df.empty:
             return pd.DataFrame(columns=STANDARD_COLUMNS)
 
+        inherited_attrs = dict(getattr(df, "attrs", {}))
         rename_map = {"turnover": "amount"}
         df = df.rename(columns=rename_map)
+        if "date" in df.columns:
+            df = df.sort_values("date", ascending=True).reset_index(drop=True)
 
+        pct_chg_missing_dates: frozenset[str] = frozenset()
         if "pct_chg" not in df.columns and "close" in df.columns:
-            df["pct_chg"] = df["close"].pct_change() * 100
+            from .base import derive_pct_chg_with_missing_dates
+
+            raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+                df.get("date"),
+                df["close"],
+            )
+            # Keep missing returns missing for SQLite and Agent consumers, which
+            # cannot reconstruct DataFrame.attrs from the cached daily rows.
+            df["pct_chg"] = raw_pct_chg
 
         for col in STANDARD_COLUMNS:
             if col not in df.columns:
                 df[col] = None
 
-        return df[STANDARD_COLUMNS]
+        result = df[STANDARD_COLUMNS]
+        if inherited_attrs:
+            result.attrs.update(inherited_attrs)
+        if pct_chg_missing_dates:
+            result.attrs["pct_chg_missing_dates"] = pct_chg_missing_dates
+        return result

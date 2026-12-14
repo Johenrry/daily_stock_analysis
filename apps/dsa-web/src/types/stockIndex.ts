@@ -4,7 +4,7 @@
  * Stock data index for autocomplete functionality
  */
 
-export type Market = 'CN' | 'HK' | 'US' | 'INDEX' | 'ETF' | 'BSE';
+export type Market = 'CN' | 'HK' | 'US' | 'JP' | 'KR' | 'INDEX' | 'ETF' | 'BSE';
 export type AssetType = 'stock' | 'index' | 'etf';
 
 /**
@@ -47,6 +47,8 @@ export interface StockSuggestion {
   nameZh: string;
   /** Market */
   market: Market;
+  /** Asset type */
+  assetType?: AssetType;
   /** Match type */
   matchType: 'exact' | 'prefix' | 'contains' | 'fuzzy';
   /** Match field */

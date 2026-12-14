@@ -1,5 +1,6 @@
 import apiClient from './index';
 import { toCamelCase } from './utils';
+import { resolveActiveUiLanguage } from '../utils/format';
 import type {
   AnalysisRequest,
   AnalysisResult,
@@ -11,6 +12,8 @@ import type {
   TaskStatus,
   TaskListResponse,
 } from '../types/analysis';
+import type { RunFlowSnapshot } from '../types/runFlow';
+import { serializeMarketReviewRegions } from '../utils/marketReviewRegion';
 
 // ============ API Interfaces ============
 
@@ -27,10 +30,12 @@ export const analysisApi = {
       report_type: data.reportType || 'detailed',
       force_refresh: data.forceRefresh || false,
       async_mode: data.asyncMode || false,
+      analysis_phase: data.analysisPhase || 'auto',
       stock_name: data.stockName,
       original_query: data.originalQuery,
       selection_source: data.selectionSource,
       skills: data.skills,
+      report_language: data.reportLanguage,
       ...(data.notify !== undefined && { notify: data.notify }),
     };
 
@@ -61,10 +66,12 @@ export const analysisApi = {
       report_type: data.reportType || 'detailed',
       force_refresh: data.forceRefresh || false,
       async_mode: true,
+      analysis_phase: data.analysisPhase || 'auto',
       stock_name: data.stockName,
       original_query: data.originalQuery,
       selection_source: data.selectionSource,
       skills: data.skills,
+      report_language: data.reportLanguage,
       ...(data.notify !== undefined && { notify: data.notify }),
     };
 
@@ -99,6 +106,8 @@ export const analysisApi = {
       '/api/v1/analysis/market-review',
       {
         send_notification: data.sendNotification ?? true,
+        report_language: data.reportLanguage,
+        ...(data.regions !== undefined && { region: serializeMarketReviewRegions(data.regions) }),
       },
       {
         validateStatus: (status) => status === 202 || status === 409,
@@ -110,7 +119,13 @@ export const analysisApi = {
       const message = detail && typeof detail === 'object' && 'message' in detail
         ? String((detail as { message?: unknown }).message || '')
         : String(response.data?.message || '');
-      throw new Error(message || '大盘复盘正在执行中，请稍后再试');
+      throw new Error(
+        message || (
+          resolveActiveUiLanguage() === 'en'
+            ? 'Market review is already running; please try again later'
+            : '大盘复盘正在执行中，请稍后再试'
+        ),
+      );
     }
 
     return toCamelCase<MarketReviewAccepted>(response.data);
@@ -157,6 +172,18 @@ export const analysisApi = {
   },
 
   /**
+   * Get a run-flow snapshot for an active analysis task.
+   * @param taskId Task ID
+   */
+  getTaskFlow: async (taskId: string): Promise<RunFlowSnapshot> => {
+    const response = await apiClient.get<Record<string, unknown>>(
+      `/api/v1/analysis/tasks/${encodeURIComponent(taskId)}/flow`
+    );
+
+    return toCamelCase<RunFlowSnapshot>(response.data);
+  },
+
+  /**
    * Get the SSE stream URL.
    */
   getTaskStreamUrl: (): string => {
@@ -176,7 +203,10 @@ export class DuplicateTaskError extends Error {
   existingTaskId: string;
 
   constructor(stockCode: string, existingTaskId: string, message?: string) {
-    super(message || `股票 ${stockCode} 正在分析中`);
+    const fallbackMessage = resolveActiveUiLanguage() === 'en'
+      ? `Stock ${stockCode} is already being analyzed`
+      : `股票 ${stockCode} 正在分析中`;
+    super(message || fallbackMessage);
     this.name = 'DuplicateTaskError';
     this.stockCode = stockCode;
     this.existingTaskId = existingTaskId;

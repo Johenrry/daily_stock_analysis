@@ -14,8 +14,9 @@ import json
 import logging
 from typing import List, Optional
 
-from src.agent.agents.base_agent import BaseAgent
-from src.agent.protocols import AgentContext, AgentOpinion, normalize_decision_signal
+from src.agent.agents.base_agent import BaseAgent, coerce_confidence, coerce_text
+from src.agent.disagreement import opinion_evidence_id
+from src.agent.protocols import AgentContext, AgentOpinion, StageStatus, normalize_decision_signal
 from src.report_language import normalize_report_language
 
 logger = logging.getLogger(__name__)
@@ -51,12 +52,19 @@ Requirements:
 """
             if report_language == "en":
                 return prompt + "\nAlways answer in English.\n"
+            if report_language == "ko":
+                return prompt + "\n항상 한국어로 답변하세요.\n"
             return prompt + "\n默认使用中文回答。\n"
 
         skills = ""
         if self.skill_instructions:
             skills = f"\n## Active Trading Skills\n\n{self.skill_instructions}\n"
 
+        conf_cap_label = (
+            "High"
+            if report_language == "en"
+            else ("High/높음" if report_language == "ko" else "High/高")
+        )
         prompt = f"""\
 You are a **Decision Synthesis Agent** that produces the final investment \
 Decision Dashboard.
@@ -107,6 +115,28 @@ Important: ``decision_type`` must stay within the existing enum
 ``buy|hold|sell``. Express stronger conviction via ``confidence_level``,
 ``sentiment_score``, and the natural-language fields instead of inventing
 new decision_type values.
+
+The nested ``dashboard`` object must include ``phase_decision`` with these
+keys: ``phase_context``, ``action_window``, ``immediate_action``,
+``watch_conditions``, ``next_check_time``, ``confidence_reason``,
+``data_limitations``. For intraday/lunch-break/near-close phases, describe the
+current action, watch conditions, and next check point. For pre-market,
+non-trading, or unknown phases, do not invent today's intraday movement. If
+quote, daily bars, or technical data is stale, fallback, missing, fetch_failed,
+partial, or estimated, ``confidence_level`` must not be {conf_cap_label} and the
+limitation must be reflected in ``confidence_reason`` or ``data_limitations``.
+
+The nested ``dashboard`` object should include optional ``signal_attribution`` when
+the available evidence supports attribution, with these keys: ``technical_indicators``, ``news_sentiment``, ``fundamentals``,
+``market_conditions``, ``strongest_bullish_signal``, ``strongest_bearish_signal``.
+The first four keys are contribution weights (0-100). Non-zero valid weights
+should sum to 100; all-zero means no effective signal and must not be faked.
+``technical_indicators`` explains the impact of technical signals on the recommendation.
+``news_sentiment`` explains the impact of news/sentiment on the recommendation.
+``fundamentals`` explains the impact of fundamental factors (valuation, earnings, financials) on the recommendation.
+``market_conditions`` explains the impact of overall market environment on the recommendation.
+``strongest_bullish_signal`` is the name of the strongest bullish signal (e.g., MACD golden cross, earnings surprise, low valuation).
+``strongest_bearish_signal`` is the name of the strongest bearish signal (e.g., MA death cross, earnings warning, high valuation).
 """
         if report_language == "en":
             return prompt + """
@@ -115,6 +145,14 @@ new decision_type values.
 - Keep every JSON key unchanged.
 - `decision_type` must remain `buy|hold|sell`.
 - Write all human-readable JSON values in English.
+"""
+        if report_language == "ko":
+            return prompt + """
+
+## Output Language
+- Keep every JSON key unchanged.
+- `decision_type` must remain `buy|hold|sell`.
+- Write all human-readable JSON values in Korean (한국어).
 """
         return prompt + """
 
@@ -140,27 +178,124 @@ new decision_type values.
                 "",
             ]
 
-        # Feed prior opinions
+        # Feed prior opinions — Orchestrator已在 _partition_skill_opinions 中完成
+        # skill 观点的分拣，ctx.opinions 中不再含 invalid skill opinion；
+        # invalid skill 观点存于 ctx.meta["invalid_opinions"]。
+        # DecisionAgent 直接消费，不再二次过滤。
+        debate_brief = ctx.meta.get("evidence_debate_brief")
         if ctx.opinions:
-            parts.append("## Agent Opinions")
-            for op in ctx.opinions:
-                parts.append(f"\n### {op.agent_name}")
+            parts.append("## Agent Opinions (Evidence Chain)")
+            for index, op in enumerate(ctx.opinions):
+                heading = opinion_evidence_id(op, index) if debate_brief else op.agent_name
+                parts.append(f"\n### {heading}")
                 parts.append(f"Signal: {op.signal} | Confidence: {op.confidence:.2f}")
                 parts.append(f"Reasoning: {op.reasoning}")
+                if debate_brief and op.source_evidence_ids:
+                    parts.append(f"Source tool calls: {', '.join(op.source_evidence_ids[:3])}")
                 if op.key_levels:
                     parts.append(f"Key levels: {json.dumps(op.key_levels)}")
                 if op.raw_data:
                     extra_keys = {k: v for k, v in op.raw_data.items()
-                                  if k not in ("signal", "confidence", "reasoning", "key_levels")}
+                                  if k not in ("signal", "confidence", "reasoning", "key_levels", "invalid_signal")}
                     if extra_keys:
                         parts.append(f"Extra data: {json.dumps(extra_keys, ensure_ascii=False, default=str)}")
                 parts.append("")
+
+        invalid_opinions = ctx.meta.get("invalid_opinions") or []
+        if invalid_opinions:
+            report_language = normalize_report_language(ctx.meta.get("report_language", "zh"))
+            reason_counts = {}
+            for item in invalid_opinions:
+                if not isinstance(item, dict):
+                    continue
+                reason = str(item.get("reason") or "unrecognized_signal")
+                reason_counts[reason] = reason_counts.get(reason, 0) + 1
+            parts.append("## Invalid Skill Opinions (Diagnostics only — not in evidence chain)")
+            if report_language == "en":
+                reason_labels = {
+                    "skill_timeout": "timed out",
+                    "skill_error": "execution error or no structured opinion",
+                    "missing_signal": "missing signal",
+                    "unrecognized_signal": "unrecognized signal",
+                    "invalid_confidence": "invalid confidence",
+                }
+                reason_summary = ", ".join(
+                    f"{count} {reason_labels.get(reason, reason)}"
+                    for reason, count in reason_counts.items()
+                )
+                parts.append(
+                    f"{len(invalid_opinions)} skill opinion(s) were excluded from the evidence chain "
+                    f"({reason_summary or 'unclassified'}); "
+                    "note them in data_limitations only and do not use them as decision evidence."
+                )
+            elif report_language == "ko":
+                reason_labels = {
+                    "skill_timeout": "실행 시간 초과",
+                    "skill_error": "실행 오류 또는 구조화된 의견 미생성",
+                    "missing_signal": "signal 누락",
+                    "unrecognized_signal": "인식할 수 없는 signal",
+                    "invalid_confidence": "유효하지 않은 신뢰도",
+                }
+                reason_summary = ", ".join(
+                    f"{reason_labels.get(reason, reason)} {count}개"
+                    for reason, count in reason_counts.items()
+                )
+                parts.append(
+                    f"총 {len(invalid_opinions)}개의 스킬 의견이 근거 체인에서 제외되었습니다"
+                    f"({reason_summary or '미분류 원인'}); "
+                    "data_limitations에만 참고로 표기하고 의사결정 근거로 사용하지 마세요."
+                )
+            else:
+                reason_labels = {
+                    "skill_timeout": "执行超时",
+                    "skill_error": "执行异常或未产出结构化观点",
+                    "missing_signal": "signal 缺失",
+                    "unrecognized_signal": "signal 无法识别",
+                    "invalid_confidence": "置信度无效",
+                }
+                reason_summary = "、".join(
+                    f"{reason_labels.get(reason, reason)} {count} 个"
+                    for reason, count in reason_counts.items()
+                )
+                parts.append(
+                    f"共 {len(invalid_opinions)} 个 skill 观点未进入证据链"
+                    f"（{reason_summary or '原因未分类'}）；"
+                    f"仅供你在 data_limitations 中标注，不得作为决策依据。"
+                )
+            parts.append("")
 
         # Feed risk flags
         if ctx.risk_flags:
             parts.append("## Risk Flags")
             for rf in ctx.risk_flags:
                 parts.append(f"- [{rf.get('severity', 'medium')}] {rf.get('category', '')}: {rf.get('description', '')}")
+            parts.append("")
+
+        disagreement_summary = ctx.meta.get("agent_disagreement_summary")
+        if isinstance(disagreement_summary, dict) and disagreement_summary:
+            parts.append("## Agent Disagreement Summary")
+            parts.append(json.dumps(disagreement_summary, ensure_ascii=False, default=str))
+            parts.append("")
+
+        if debate_brief:
+            parts.append("## Bull/Bear Evidence Debate")
+            parts.append(json.dumps(debate_brief, ensure_ascii=False, default=str))
+            parts.append(
+                "Weigh the available bull and bear arguments against the referenced opinions and sources. "
+                "References of the form opinion_id/field point to the named field of that opinion. "
+                "Use the risk review to examine downside when there is no opposing strategy opinion. "
+                "Explain which evidence drives the decision and identify evidence gaps."
+            )
+            if ctx.meta.get("risk_review_required"):
+                status = ctx.meta.get("risk_review_status", StageStatus.PENDING)
+                parts.append(f"Mandatory risk review status: {status.value}")
+                if status == StageStatus.COMPLETED:
+                    parts.append(
+                        "Address the risk review findings before recommending an action. "
+                        "If the enabled risk control plan vetoes buying, defer any buy or add recommendation."
+                    )
+                else:
+                    parts.append("Disclose that the mandatory risk review is incomplete and avoid an unreviewed buy recommendation.")
             parts.append("")
 
         # Skill meta
@@ -181,7 +316,7 @@ new decision_type values.
     def post_process(self, ctx: AgentContext, raw_text: str) -> Optional[AgentOpinion]:
         """Store the parsed dashboard in ctx.meta; also return an opinion."""
         if self._is_chat_mode(ctx):
-            text = (raw_text or "").strip()
+            text = raw_text.strip() if isinstance(raw_text, str) else ""
             if not text:
                 return None
 
@@ -203,18 +338,23 @@ new decision_type values.
                 dashboard.get("decision_type", "hold")
             )
             ctx.set_data("final_dashboard", dashboard)
-            try:
-                _raw_score = dashboard.get("sentiment_score", 50) or 50
-                _score = float(_raw_score)
-            except (TypeError, ValueError):
-                _score = 50.0
-            return AgentOpinion(
+            raw_score = dashboard.get("sentiment_score")
+            confidence, conf_valid = coerce_confidence(
+                raw_score,
+                default=0.5,
+                scale=100.0,
+                present=("sentiment_score" in dashboard),
+            )
+            opinion = AgentOpinion(
                 agent_name=self.agent_name,
                 signal=dashboard.get("decision_type", "hold"),
-                confidence=min(1.0, _score / 100.0),
-                reasoning=dashboard.get("analysis_summary", ""),
+                confidence=confidence,
+                reasoning=coerce_text(dashboard.get("analysis_summary"), default=""),
                 raw_data=dashboard,
             )
+            if not conf_valid:
+                opinion._confidence_input_valid = False
+            return opinion
         else:
             # Even if JSON parsing fails, store the raw text for downstream use
             ctx.set_data("final_dashboard_raw", raw_text)

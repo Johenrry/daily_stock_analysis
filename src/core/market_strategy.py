@@ -163,10 +163,125 @@ HK_BLUEPRINT = MarketStrategyBlueprint(
 )
 
 
+JP_BLUEPRINT = MarketStrategyBlueprint(
+    region="jp",
+    title="日本市场三段式复盘策略",
+    positioning="聚焦日经225、东证指数、汇率与全球风险偏好，形成次日交易计划。",
+    principles=[
+        "先看日经225与TOPIX是否同向，再看日元、半导体/出口链与金融股表现。",
+        "把指数结论映射到仓位、节奏与风险控制动作。",
+        "只基于可得指数、新闻和价格行为判断，不臆造市场广度或板块统计。",
+    ],
+    dimensions=[
+        StrategyDimension(
+            name="趋势结构",
+            objective="判断日本市场处于上攻、震荡还是防守阶段。",
+            checkpoints=["日经225/TOPIX是否同向", "指数是否突破或跌破关键区间", "大盘权重与成长链是否共振"],
+        ),
+        StrategyDimension(
+            name="宏观与汇率",
+            objective="识别日元、利率和全球风险偏好对权益市场的影响。",
+            checkpoints=["日元方向对出口链的影响", "日本央行和美债利率叙事", "海外科技股与半导体链映射"],
+        ),
+        StrategyDimension(
+            name="主题线索",
+            objective="提炼可延续主线与需要规避的拥挤方向。",
+            checkpoints=["半导体/自动化/汽车链持续性", "金融与内需股是否轮动", "新闻催化是否支撑价格行为"],
+        ),
+    ],
+    action_framework=[
+        "进攻：主要指数共振上行 + 外部风险偏好改善 + 主线强化。",
+        "均衡：指数分化或汇率扰动，降低追涨并等待确认。",
+        "防守：主要指数转弱或外部风险升温，优先控制仓位。",
+    ],
+)
+
+KR_BLUEPRINT = MarketStrategyBlueprint(
+    region="kr",
+    title="韩国市场三段式复盘策略",
+    positioning="聚焦 KOSPI、KOSDAQ、半导体权重与全球科技风险偏好，形成次日交易计划。",
+    principles=[
+        "先看 KOSPI/KOSDAQ 是否同向，再看三星电子、SK 海力士等权重线索。",
+        "区分指数 beta、半导体周期和成长股风险偏好的贡献。",
+        "只基于可得指数、新闻和价格行为判断，不臆造市场广度或板块统计。",
+    ],
+    dimensions=[
+        StrategyDimension(
+            name="趋势结构",
+            objective="判断韩国市场处于上攻、震荡还是防守阶段。",
+            checkpoints=["KOSPI/KOSDAQ 是否同向", "权重股是否支撑指数", "关键支撑阻力是否被突破"],
+        ),
+        StrategyDimension(
+            name="科技周期",
+            objective="识别半导体、AI 硬件和全球科技股对韩国市场的映射。",
+            checkpoints=["存储/半导体链新闻催化", "美股科技方向联动", "外资风险偏好变化"],
+        ),
+        StrategyDimension(
+            name="主题线索",
+            objective="提炼可延续主线与需要规避的拥挤方向。",
+            checkpoints=["电池/汽车/互联网是否轮动", "KOSDAQ 成长股风险偏好", "新闻催化是否支撑价格行为"],
+        ),
+    ],
+    action_framework=[
+        "进攻：KOSPI/KOSDAQ 共振上行 + 科技权重确认 + 外部风险偏好改善。",
+        "均衡：指数或权重股分化，控制仓位并等待确认。",
+        "防守：科技权重转弱或外部风险升温，优先控制回撤。",
+    ],
+)
+
+TW_BLUEPRINT = MarketStrategyBlueprint(
+    region="tw",
+    title="台股指数与新闻复盘策略",
+    positioning="根据台湾加权指数、柜买指数与可核实新闻，评估次日风险状态。",
+    principles=[
+        "先确认指数数据覆盖范围，再判断加权指数与柜买指数是否同向。",
+        "区分半导体权重股与中小型股线索，不把单一指数代表为全市场。",
+        "不臆造三大法人资金流、市场宽度、成交额汇总或板块排行。",
+    ],
+    dimensions=[
+        StrategyDimension(
+            name="指数结构",
+            objective="通过可用的加权指数与柜买指数判断趋势及分化。",
+            checkpoints=["哪些指数有可用数据", "加权指数与柜买指数是否同向", "关键支撑阻力是否得到确认"],
+        ),
+        StrategyDimension(
+            name="新闻催化",
+            objective="结合半导体、出口链与全球科技新闻识别风险线索。",
+            checkpoints=["台积电与半导体供应链新闻", "海外科技市场联动", "催化是否有可靠新闻来源"],
+        ),
+    ],
+    action_framework=[
+        "进攻：可用指数与新闻线索共振，并说明数据局限。",
+        "均衡：指数分化或覆盖不足，控制仓位并等待确认。",
+        "防守：指数转弱或外部风险上升，优先控制回撤。",
+    ],
+)
+
+
+AU_BLUEPRINT = MarketStrategyBlueprint(
+    region="au", title="Australian ASX index and news review",
+    positioning="Use Australian ASX evidence, AUD and Australia/Sydney session dates, not US or China market rules.",
+    principles=["Use only supplied, dated ASX index data and verified news.",
+                "Disclose missing news, market breadth, flows and sector rankings; never invent them.",
+                "Distinguish Australian-listed ETFs from operating companies."],
+    dimensions=[StrategyDimension(name="ASX market evidence", objective="Assess index direction and evidence quality.",
+                    checkpoints=["S&P/ASX 200 and All Ordinaries coverage", "RBA, AUD and sector exposure only when evidence is supplied"])],
+    action_framework=["Do not infer a buy, hold or sell signal from unavailable data."],
+)
+
+
 def get_market_strategy_blueprint(region: str) -> MarketStrategyBlueprint:
     """Return strategy blueprint by market region."""
+    if region == "au":
+        return AU_BLUEPRINT
     if region == "us":
         return US_BLUEPRINT
     if region == "hk":
         return HK_BLUEPRINT
+    if region == "jp":
+        return JP_BLUEPRINT
+    if region == "kr":
+        return KR_BLUEPRINT
+    if region == "tw":
+        return TW_BLUEPRINT
     return CN_BLUEPRINT

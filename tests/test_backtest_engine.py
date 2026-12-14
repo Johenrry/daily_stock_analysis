@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unit tests for backtest engine."""
 
+import math
 import unittest
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -17,6 +18,27 @@ class Bar:
 
 
 class BacktestEngineTestCase(unittest.TestCase):
+    def test_invalid_targets_do_not_simulate_a_trade_from_new_entry(self):
+        for stop_loss, take_profit in ((95, 105), (95, 110), (110, 120), (115, None)):
+            with self.subTest(stop_loss=stop_loss, take_profit=take_profit):
+                res = BacktestEngine.evaluate_single(
+                    operation_advice="买入",
+                    analysis_date=date(2024, 1, 5),
+                    start_price=110,
+                    forward_bars=[Bar(date(2024, 1, 8), high=112, low=109, close=111)],
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
+                    config=EvaluationConfig(eval_window_days=1),
+                )
+                self.assertEqual(res["eval_status"], "completed")
+                self.assertAlmostEqual(res["stock_return_pct"], 100 / 110)
+                self.assertIsNone(res["hit_stop_loss"])
+                self.assertIsNone(res["hit_take_profit"])
+                self.assertIsNone(res["simulated_exit_price"])
+                self.assertIsNone(res["simulated_return_pct"])
+                self.assertEqual(res["simulated_exit_reason"], "invalid_targets")
+                self.assertEqual(res["first_hit"], "not_applicable")
+
     def _bars(self, start: date, closes, highs=None, lows=None):
         highs = highs or closes
         lows = lows or closes
@@ -147,6 +169,92 @@ class BacktestEngineTestCase(unittest.TestCase):
             take_profit=None,
             config=cfg,
         )
+        self.assertEqual(res["outcome"], "win")
+
+    def test_decision_signal_helper_classifies_structured_up_not_down_and_not_up(self):
+        cfg = EvaluationConfig(eval_window_days=3, neutral_band_pct=2.0, engine_version="decision-signal-v1")
+
+        up = BacktestEngine.evaluate_decision_signal(
+            direction_expected="up",
+            anchor_date=date(2024, 1, 1),
+            start_price=100,
+            forward_bars=self._bars(date(2024, 1, 1), [101, 102, 103]),
+            config=cfg,
+        )
+        not_down = BacktestEngine.evaluate_decision_signal(
+            direction_expected="not_down",
+            anchor_date=date(2024, 1, 1),
+            start_price=100,
+            forward_bars=self._bars(date(2024, 1, 1), [99.5, 99, 99]),
+            config=cfg,
+        )
+        not_up = BacktestEngine.evaluate_decision_signal(
+            direction_expected="not_up",
+            anchor_date=date(2024, 1, 1),
+            start_price=100,
+            forward_bars=self._bars(date(2024, 1, 1), [100.5, 101, 101.5]),
+            config=cfg,
+        )
+        not_up_miss = BacktestEngine.evaluate_decision_signal(
+            direction_expected="not_up",
+            anchor_date=date(2024, 1, 1),
+            start_price=100,
+            forward_bars=self._bars(date(2024, 1, 1), [101, 102, 103]),
+            config=cfg,
+        )
+
+        self.assertEqual(up["outcome"], "hit")
+        self.assertEqual(not_down["outcome"], "neutral")
+        self.assertEqual(not_up["outcome"], "hit")
+        self.assertEqual(not_up_miss["outcome"], "miss")
+
+    def test_decision_signal_helper_rejects_non_finite_prices(self):
+        cfg = EvaluationConfig(eval_window_days=1, neutral_band_pct=2.0, engine_version="decision-signal-v1")
+
+        bad_start = BacktestEngine.evaluate_decision_signal(
+            direction_expected="up",
+            anchor_date=date(2024, 1, 1),
+            start_price=math.nan,
+            forward_bars=self._bars(date(2024, 1, 1), [103]),
+            config=cfg,
+        )
+        bad_end = BacktestEngine.evaluate_decision_signal(
+            direction_expected="up",
+            anchor_date=date(2024, 1, 1),
+            start_price=100,
+            forward_bars=[Bar(date=date(2024, 1, 2), high=101, low=99, close=math.nan)],
+            config=cfg,
+        )
+        bad_bounds = BacktestEngine.evaluate_decision_signal(
+            direction_expected="up",
+            anchor_date=date(2024, 1, 1),
+            start_price=100,
+            forward_bars=[Bar(date=date(2024, 1, 2), high=math.inf, low=-math.inf, close=103)],
+            config=cfg,
+        )
+
+        self.assertEqual(bad_start["eval_status"], "unable")
+        self.assertEqual(bad_start["unable_reason"], "invalid_anchor_price")
+        self.assertEqual(bad_end["eval_status"], "unable")
+        self.assertEqual(bad_end["unable_reason"], "invalid_end_close")
+        self.assertEqual(bad_bounds["eval_status"], "completed")
+        self.assertEqual(bad_bounds["stock_return_pct"], 3.0)
+        self.assertIsNone(bad_bounds["max_high"])
+        self.assertIsNone(bad_bounds["min_low"])
+
+    def test_decision_signal_helper_does_not_change_evaluate_single_hold_behavior(self):
+        cfg = EvaluationConfig(eval_window_days=3, neutral_band_pct=2.0)
+        res = BacktestEngine.evaluate_single(
+            operation_advice="持有",
+            analysis_date=date(2024, 1, 1),
+            start_price=100,
+            forward_bars=self._bars(date(2024, 1, 1), [100.2, 100.4, 100.6]),
+            stop_loss=None,
+            take_profit=None,
+            config=cfg,
+        )
+
+        self.assertEqual(res["direction_expected"], "not_down")
         self.assertEqual(res["outcome"], "win")
 
     def test_stop_loss_hit_first(self):
@@ -354,6 +462,51 @@ class BacktestEngineTestCase(unittest.TestCase):
             BacktestEngine.infer_direction_expected("观望后买入"),
             "flat",
         )
+
+    def test_gap_down_below_stop_loss_fills_at_open_price(self):
+        @dataclass
+        class OhlcBar:
+            date: date
+            open: float
+            high: float
+            low: float
+            close: float
+
+        cfg = EvaluationConfig(eval_window_days=2, neutral_band_pct=2.0)
+        gap_bars = [
+            OhlcBar(date=date(2024, 1, 2), open=88.0, high=91.0, low=87.0, close=89.0),
+            OhlcBar(date=date(2024, 1, 3), open=89.0, high=92.0, low=88.0, close=90.0),
+        ]
+        res = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=gap_bars,
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertTrue(res["hit_stop_loss"])
+        self.assertEqual(res["first_hit"], "stop_loss")
+        self.assertEqual(res["simulated_exit_price"], 88.0)
+        self.assertAlmostEqual(res["simulated_return_pct"], -12.0)
+
+        # Normal intraday breakdown from open >= stop_loss still fills at stop_loss
+        intraday_bars = [
+            OhlcBar(date=date(2024, 1, 2), open=97.5, high=98.0, low=93.0, close=94.0),
+            OhlcBar(date=date(2024, 1, 3), open=94.0, high=95.0, low=92.0, close=93.0),
+        ]
+        res_intraday = BacktestEngine.evaluate_single(
+            operation_advice="买入",
+            analysis_date=date(2024, 1, 1),
+            start_price=100.0,
+            forward_bars=intraday_bars,
+            stop_loss=95.0,
+            take_profit=110.0,
+            config=cfg,
+        )
+        self.assertEqual(res_intraday["simulated_exit_price"], 95.0)
+        self.assertAlmostEqual(res_intraday["simulated_return_pct"], -5.0)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -16,17 +17,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pandas as pd
 from fastapi.testclient import TestClient
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    sys.modules["litellm"] = MagicMock()
 
 import src.auth as auth
 from api.app import create_app
 from src.config import Config
 from src.repositories.alert_repo import AlertRepository
+from src.repositories.portfolio_repo import PortfolioRepository
+from src.services.alert_service import AlertService
+from src.services.alert_worker import AlertWorker
 from src.services.portfolio_service import PortfolioService
-from src.storage import AlertCooldownRecord, AlertNotificationRecord, AlertTriggerRecord, Base, DatabaseManager
+from src.storage import (
+    AlertCooldownRecord, AlertNotificationRecord, AlertTriggerRecord, Base, DatabaseManager,
+    PortfolioDailySnapshot, PortfolioPosition, PortfolioPositionLot, PortfolioTrade,
+)
 
 
 def _reset_auth_globals() -> None:
@@ -91,6 +94,249 @@ class AlertApiTestCase(unittest.TestCase):
         resp = self.client.post("/api/v1/alerts/rules", json=body)
         self.assertEqual(resp.status_code, 200, resp.text)
         return resp.json()
+
+    def test_legacy_source_counts_follow_worker_dedup_and_db_deletion(self) -> None:
+        legacy = {"stock_code": "000001", "alert_type": "price_cross", "direction": "above", "price": 10}
+        config = SimpleNamespace(agent_event_alert_rules_json=json.dumps([legacy]))
+        with patch("api.v1.endpoints.alerts.get_config", return_value=config):
+            initial = self.client.get("/api/v1/alerts/rules").json()
+            self.assertEqual(initial["total"], 0)
+            self.assertEqual(initial["rule_sources"], {"legacy_configured": 1, "legacy_effective": 1})
+            created = self.client.post("/api/v1/alerts/rules", json={
+                "target": "000001", "alert_type": "price_cross",
+                "parameters": {"direction": "above", "price": 10},
+            }).json()
+            rule_id = created["id"]
+            # Source counts describe the unfiltered runtime, not this page.
+            shadowed = self.client.get("/api/v1/alerts/rules?enabled=false").json()
+            self.assertEqual(shadowed["total"], 0)
+            self.assertEqual(shadowed["rule_sources"], {"legacy_configured": 1, "legacy_effective": 0})
+            self.client.post(f"/api/v1/alerts/rules/{rule_id}/disable")
+            self.assertEqual(self.client.get("/api/v1/alerts/rules").json()["rule_sources"]["legacy_effective"], 1)
+            self.client.delete(f"/api/v1/alerts/rules/{rule_id}")
+            final = self.client.get("/api/v1/alerts/rules").json()
+            self.assertEqual(final["total"], 0)
+            self.assertEqual(final["rule_sources"], initial["rule_sources"])
+
+    def test_legacy_source_counts_validate_and_deduplicate_config_entries(self) -> None:
+        legacy = {"stock_code": "000001", "alert_type": "price_cross", "direction": "above", "price": 10}
+        for raw, configured, effective in (
+            ("", 0, 0),
+            ("not-json", 0, 0),
+            (json.dumps([legacy, legacy, {**legacy, "price": -1}]), 2, 1),
+        ):
+            with self.subTest(raw=raw), patch(
+                "api.v1.endpoints.alerts.get_config",
+                return_value=SimpleNamespace(agent_event_alert_rules_json=raw),
+            ):
+                response = self.client.get("/api/v1/alerts/rules")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["rule_sources"], {
+                    "legacy_configured": configured, "legacy_effective": effective,
+                })
+
+    def test_legacy_sources_replay_real_holdings_without_quotes_or_writes(self) -> None:
+        portfolio = PortfolioService()
+        account = portfolio.create_account(name="Sources", broker=None, market="us", base_currency="USD")
+        account_id = account["id"]
+        portfolio.record_trade(
+            account_id=account_id, symbol="AAPL", trade_date=date.today(), side="buy", quantity=2, price=10,
+        )
+        portfolio.record_trade(
+            account_id=account_id, symbol="MSFT", trade_date=date.today(), side="buy", quantity=1, price=20,
+        )
+        self._create_rule({"target": "000001", "parameters": {"direction": "above", "price": 10}})
+        self._create_rule({"target_scope": "watchlist", "target": "default"})
+        self._create_rule({"target_scope": "portfolio_holdings", "target": str(account_id)})
+        legacy = {"stock_code": "000001", "alert_type": "price_cross", "direction": "above", "price": 10}
+        config = SimpleNamespace(
+            agent_event_monitor_enabled=False,
+            agent_event_alert_rules_json=json.dumps([legacy, legacy]),
+            stock_list=["000001", "AAPL", "MSFT"],
+        )
+
+        def stored_state():
+            with self.db.get_session() as session:
+                return [
+                    session.execute(model.__table__.select().order_by(model.id)).all()
+                    for model in (PortfolioPosition, PortfolioPositionLot, PortfolioDailySnapshot)
+                ]
+
+        # Test both an unreplayed ledger and populated caches. A cached-position
+        # shortcut would miss the holdings entirely in the first case.
+        for seed_cache in (False, True):
+            if seed_cache:
+                portfolio.get_portfolio_snapshot(account_id=account_id, include_realtime=False)
+            before = stored_state()
+            self.assertEqual([len(rows) for rows in before], [2, 2, 1] if seed_cache else [0, 0, 0])
+            # Only guard the actual I/O boundaries; use real services, ledger replay,
+            # expansion, repository ordering and database reads throughout.
+            with patch("api.v1.endpoints.alerts.get_config", return_value=config), patch.object(
+                PortfolioService, "_fetch_realtime_position_price", side_effect=AssertionError("unexpected live quote"),
+            ) as quote, patch.object(
+                PortfolioRepository, "replace_positions_lots_and_snapshot", autospec=True,
+                side_effect=PortfolioRepository.replace_positions_lots_and_snapshot,
+            ) as write, patch("src.services.portfolio_alerts.EXPANDED_TARGET_SOFT_CAP", 2):
+                # The two holdings and two capped watchlist targets consume four
+                # slots before the older single-symbol rule can shadow the legacy.
+                for limit, effective in ((1, 1), (2, 1), (3, 1), (4, 1), (5, 0)):
+                    with self.subTest(limit=limit), patch("src.services.alert_worker.ALERT_WORKER_RULE_LIMIT", limit):
+                        for monitor_enabled in (False, True):
+                            config.agent_event_monitor_enabled = monitor_enabled
+                            for query in ("", "?enabled=false", "?page=2&page_size=1", "?target_scope=single_symbol"):
+                                response = self.client.get(f"/api/v1/alerts/rules{query}")
+                                self.assertEqual(response.status_code, 200, response.text)
+                                self.assertEqual(response.json()["rule_sources"], {
+                                    "legacy_configured": 2, "legacy_effective": effective,
+                                })
+                quote.assert_not_called()
+                write.assert_not_called()
+                self.assertEqual(stored_state(), before)
+
+        # Background loading retains its live quote and snapshot persistence.
+        with patch.object(PortfolioService, "_fetch_realtime_position_price", return_value=(30.0, "test")) as quote:
+            runtime = AlertWorker()._load_runtime_rules(config)
+        self.assertEqual(sum(rule.source == "legacy_env" for rule in runtime), 0)
+        self.assertEqual({call.args[0] for call in quote.call_args_list}, {"AAPL", "MSFT"})
+        self.assertNotEqual(stored_state(), before)
+
+    def test_legacy_sources_cache_holdings_expansion_only_within_each_request(self) -> None:
+        portfolio = PortfolioService()
+        account_ids = [
+            portfolio.create_account(name=name, broker=None, market="us", base_currency="USD")["id"]
+            for name in ("First", "Second")
+        ]
+        for account_id, symbol, quantity in (
+            (account_ids[0], "AAPL", 2), (account_ids[0], "MSFT", 1), (account_ids[1], "TSLA", 1),
+        ):
+            portfolio.record_trade(
+                account_id=account_id, symbol=symbol, trade_date=date.today(),
+                side="buy", quantity=quantity, price=10,
+            )
+        legacy = {"stock_code": "000001", "alert_type": "price_cross", "direction": "above", "price": 10}
+        config = SimpleNamespace(agent_event_alert_rules_json=json.dumps([legacy]))
+        self._create_rule({"target": "000001", "parameters": {"direction": "above", "price": 10}})
+        for target in (str(account_ids[0]), str(account_ids[1]), "all"):
+            for price in (10, 11):
+                self._create_rule({
+                    "target_scope": "portfolio_holdings", "target": target,
+                    "parameters": {"direction": "above", "price": price},
+                })
+
+        with patch("api.v1.endpoints.alerts.get_config", return_value=config), patch.object(
+            PortfolioService, "get_portfolio_snapshot", autospec=True,
+            side_effect=PortfolioService.get_portfolio_snapshot,
+        ) as snapshot, patch.object(
+            PortfolioService, "_replay_account", autospec=True, side_effect=PortfolioService._replay_account,
+        ) as replay, patch.object(
+            PortfolioService, "_fetch_realtime_position_price", side_effect=AssertionError("unexpected live quote"),
+        ) as quote, patch.object(
+            PortfolioRepository, "replace_positions_lots_and_snapshot", autospec=True,
+            side_effect=PortfolioRepository.replace_positions_lots_and_snapshot,
+        ) as write, patch("src.services.portfolio_alerts.EXPANDED_TARGET_SOFT_CAP", 2):
+            # Six batch rules still consume ten runtime slots after expansion;
+            # caching must share targets, not omit repeated rules from that count.
+            for limit, effective in ((10, 1), (11, 0)):
+                with patch("src.services.alert_worker.ALERT_WORKER_RULE_LIMIT", limit):
+                    for query in ("", "?enabled=false", "?page=2&page_size=1", "?target_scope=single_symbol"):
+                        snapshot.reset_mock()
+                        replay.reset_mock()
+                        response = self.client.get(f"/api/v1/alerts/rules{query}")
+                        self.assertEqual(response.status_code, 200, response.text)
+                        self.assertEqual(response.json()["rule_sources"], {
+                            "legacy_configured": 1, "legacy_effective": effective,
+                        })
+                        self.assertEqual(snapshot.call_count, 3)
+                        self.assertEqual(replay.call_count, 4)
+                        self.assertEqual(
+                            {call.kwargs["account_id"] for call in snapshot.call_args_list},
+                            {None, *account_ids},
+                        )
+                        self.assertTrue(all(call.kwargs["read_only"] for call in snapshot.call_args_list))
+
+            # Close the first account's holdings without populating position caches.
+            # A new request must see fewer expanded slots and the restored DB shadow.
+            for symbol, quantity in (("AAPL", 2), ("MSFT", 1)):
+                portfolio.record_trade(
+                    account_id=account_ids[0], symbol=symbol, trade_date=date.today(),
+                    side="sell", quantity=quantity, price=10,
+                )
+            snapshot.reset_mock()
+            replay.reset_mock()
+            with patch("src.services.alert_worker.ALERT_WORKER_RULE_LIMIT", 10):
+                response = self.client.get("/api/v1/alerts/rules")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["rule_sources"], {"legacy_configured": 1, "legacy_effective": 0})
+            self.assertEqual(snapshot.call_count, 3)
+            self.assertEqual(replay.call_count, 4)
+            quote.assert_not_called()
+            write.assert_not_called()
+
+            config.agent_event_alert_rules_json = ""
+            snapshot.reset_mock()
+            response = self.client.get("/api/v1/alerts/rules")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["rule_sources"], {"legacy_configured": 0, "legacy_effective": 0})
+            snapshot.assert_not_called()
+
+    def test_legacy_sources_cache_failed_holdings_expansion_and_retry_next_request(self) -> None:
+        portfolio = PortfolioService()
+        account_id = portfolio.create_account(
+            name="Invalid ledger", broker=None, market="us", base_currency="USD",
+        )["id"]
+        trade_id = portfolio.record_trade(
+            account_id=account_id, symbol="AAPL", trade_date=date.today(),
+            side="buy", quantity=1, price=10,
+        )["id"]
+        # Simulate a malformed imported ledger, without mocking replay or expansion.
+        with self.db.get_session() as session:
+            session.query(PortfolioTrade).filter_by(id=trade_id).update({"quantity": -1})
+            session.commit()
+
+        legacy = {"stock_code": "000001", "alert_type": "price_cross", "direction": "above", "price": 10}
+        config = SimpleNamespace(agent_event_alert_rules_json=json.dumps([legacy]))
+        self._create_rule({"target": "000001", "parameters": {"direction": "above", "price": 10}})
+        holdings = [
+            self._create_rule({
+                "target_scope": "portfolio_holdings", "target": str(account_id),
+                "parameters": {"direction": "above", "price": price},
+            })
+            for price in (10, 11)
+        ]
+        with patch("api.v1.endpoints.alerts.get_config", return_value=config), patch.object(
+            PortfolioService, "_replay_account", autospec=True, side_effect=PortfolioService._replay_account,
+        ) as replay:
+            # Each failed rule still consumes one slot, even though expansion is shared.
+            for limit, effective in ((2, 1), (3, 0)):
+                replay.reset_mock()
+                with patch("src.services.alert_worker.ALERT_WORKER_RULE_LIMIT", limit):
+                    response = self.client.get("/api/v1/alerts/rules")
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["rule_sources"], {
+                    "legacy_configured": 1, "legacy_effective": effective,
+                })
+                self.assertEqual(replay.call_count, 1)
+
+            replay.reset_mock()
+            runtime = AlertWorker()._load_runtime_rules(config, read_only=True)
+            failed = [rule for rule in runtime if rule.effective_target == f"portfolio_holdings:{account_id}"]
+            self.assertEqual({rule.rule.metadata["persisted_rule_id"] for rule in failed}, {
+                row["id"] for row in holdings
+            })
+            self.assertTrue(all(rule.rule.record_status == "failed" for rule in failed))
+            self.assertEqual(replay.call_count, 1)
+
+            # A repaired ledger must be read on the next request, without a stale failure.
+            with self.db.get_session() as session:
+                session.query(PortfolioTrade).filter_by(id=trade_id).update({"quantity": 1})
+                session.commit()
+            replay.reset_mock()
+            response = self.client.get("/api/v1/alerts/rules")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["rule_sources"], {"legacy_configured": 1, "legacy_effective": 0})
+            self.assertEqual(replay.call_count, 1)
+            runtime = AlertWorker()._load_runtime_rules(config, read_only=True)
+            self.assertEqual(sum(rule.effective_target == "AAPL" for rule in runtime), 2)
 
     def test_rule_crud_enable_disable_and_delete(self) -> None:
         created = self._create_rule()
@@ -245,6 +491,19 @@ class AlertApiTestCase(unittest.TestCase):
         self.assertEqual(payload["total"], 1)
         self.assertEqual(payload["items"][0]["target"], "300750")
         self.assertEqual(payload["items"][0]["parameters"]["change_pct"], 3.5)
+
+    def test_single_symbol_filter_is_case_insensitive_for_legacy_targets(self) -> None:
+        created = self._create_rule({"target": "Brk.B"})
+
+        resp = self.client.get(
+            "/api/v1/alerts/rules",
+            params={"target_scope": "single_symbol", "target": "BRK.B"},
+        )
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["total"], 1)
+        self.assertEqual(resp.json()["items"][0]["id"], created["id"])
+        self.assertEqual(resp.json()["items"][0]["target"], "Brk.B")
 
     def test_create_p5_technical_indicator_rules(self) -> None:
         cases = [
@@ -422,8 +681,45 @@ class AlertApiTestCase(unittest.TestCase):
         self.assertFalse(payload["triggered"])
         self.assertEqual(payload["evaluated_count"], 1)
         self.assertEqual(payload["skipped_count"], 1)
+        self.assertEqual(payload["failed_count"], 0)
         self.assertEqual(payload["target_results"][0]["record_status"], "skipped")
         self.assertIn("timed out", payload["target_results"][0]["message"])
+
+    def test_p6_watchlist_dry_run_truncated_batch_exposes_failed_count(self) -> None:
+        rule = self._create_rule({
+            "name": "Watchlist 21 targets",
+            "target_scope": "watchlist",
+            "target": "default",
+            "alert_type": "price_cross",
+            "parameters": {"direction": "above", "price": 10},
+        })
+        symbols = [f"600{idx:03d}" for idx in range(1, 22)]
+        failed_symbol = symbols[-1]
+        watchlist_config = SimpleNamespace(stock_list=symbols)
+
+        async def _quote(_monitor, stock_code):
+            if stock_code == failed_symbol:
+                raise RuntimeError("quote provider failed")
+            return SimpleNamespace(price=12.0)
+
+        with patch("src.config.get_config", return_value=watchlist_config), patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=_quote,
+        ):
+            resp = self.client.post(f"/api/v1/alerts/rules/{rule['id']}/test")
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        payload = resp.json()
+        self.assertEqual(payload["status"], "triggered")
+        self.assertTrue(payload["triggered"])
+        self.assertEqual(payload["evaluated_count"], 21)
+        self.assertEqual(payload["triggered_count"], 20)
+        self.assertEqual(payload["degraded_count"], 0)
+        self.assertEqual(payload["skipped_count"], 0)
+        self.assertEqual(payload["failed_count"], 1)
+        self.assertEqual(len(payload["target_results"]), 20)
+        self.assertTrue(all(item["triggered"] for item in payload["target_results"]))
+        self.assertIn("1 failed", payload["message"])
 
     def test_p6_portfolio_account_cooldown_summary_uses_effective_target(self) -> None:
         created = self._create_rule({
@@ -482,6 +778,117 @@ class AlertApiTestCase(unittest.TestCase):
         )
         self.assertEqual(missing_target.status_code, 422)
 
+    def test_market_alert_scope_type_matrix_and_target_normalization(self) -> None:
+        created = self._create_rule({
+            "name": "Market red/yellow",
+            "target_scope": "market",
+            "target": " CN ",
+            "alert_type": "market_light_status",
+            "parameters": {"statuses": ["red", "yellow"]},
+        })
+        self.assertEqual(created["target"], "cn")
+        self.assertEqual(created["parameters"], {"statuses": ["red", "yellow"]})
+
+        invalid_symbol_rule = self.client.post(
+            "/api/v1/alerts/rules",
+            json={
+                "target_scope": "market",
+                "target": "cn",
+                "alert_type": "price_cross",
+                "parameters": {"direction": "above", "price": 10},
+            },
+        )
+        self.assertEqual(invalid_symbol_rule.status_code, 400, invalid_symbol_rule.text)
+        self.assertEqual(invalid_symbol_rule.json()["error"], "validation_error")
+
+        invalid_market_rule = self.client.post(
+            "/api/v1/alerts/rules",
+            json={
+                "target_scope": "single_symbol",
+                "target": "600519",
+                "alert_type": "market_light_status",
+                "parameters": {"statuses": ["red"]},
+            },
+        )
+        self.assertEqual(invalid_market_rule.status_code, 400, invalid_market_rule.text)
+        self.assertEqual(invalid_market_rule.json()["error"], "validation_error")
+
+        invalid_target = self.client.post(
+            "/api/v1/alerts/rules",
+            json={
+                "target_scope": "market",
+                "target": "eu",
+                "alert_type": "market_light_score_drop",
+                "parameters": {"min_drop": 10},
+            },
+        )
+        self.assertEqual(invalid_target.status_code, 400, invalid_target.text)
+        self.assertEqual(invalid_target.json()["error"], "validation_error")
+
+        for market in ("jp", "kr"):
+            with self.subTest(market=market):
+                unsupported_market = self.client.post(
+                    "/api/v1/alerts/rules",
+                    json={
+                        "target_scope": "market",
+                        "target": market,
+                        "alert_type": "market_light_status",
+                        "parameters": {"statuses": ["red"]},
+                    },
+                )
+                self.assertEqual(unsupported_market.status_code, 400, unsupported_market.text)
+                self.assertEqual(unsupported_market.json()["error"], "validation_error")
+                self.assertIn("cn, hk, us", unsupported_market.json()["message"])
+
+    def test_dry_run_market_light_rule_uses_snapshot_and_does_not_write_history(self) -> None:
+        rule = self._create_rule({
+            "name": "Market risk-off",
+            "target_scope": "market",
+            "target": "cn",
+            "alert_type": "market_light_status",
+            "parameters": {"statuses": ["red", "yellow"]},
+        })
+        snapshot = {
+            "region": "cn",
+            "trade_date": "2026-03-07",
+            "status": "red",
+            "score": 35,
+            "label": "偏防守",
+            "temperature_label": "偏弱",
+            "reasons": ["test"],
+            "guidance": "test",
+            "dimensions": {
+                "breadth": {"score": 20, "available": True},
+                "index": {"score": 30, "available": True},
+                "limit": {"score": 10, "available": True},
+            },
+            "data_quality": "ok",
+        }
+
+        async def _run_inline(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        with patch("src.services.market_light_alerts.get_open_markets_today", return_value={"cn"}), patch(
+            "src.services.market_light_alerts.build_current_snapshot", return_value=snapshot
+        ) as build_snapshot, patch("src.services.alert_service.asyncio.to_thread", new=_run_inline):
+            resp = self.client.post(f"/api/v1/alerts/rules/{rule['id']}/test")
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        payload = resp.json()
+        self.assertEqual(payload["target_scope"], "market")
+        self.assertTrue(payload["triggered"])
+        self.assertEqual(payload["status"], "triggered")
+        self.assertEqual(payload["observed_value"], 35.0)
+        self.assertEqual(payload["evaluated_count"], 1)
+        self.assertEqual(payload["triggered_count"], 1)
+        self.assertEqual(payload["target_results"][0]["target"], "cn")
+        self.assertEqual(payload["target_results"][0]["display_target"], "A股大盘")
+        self.assertEqual(payload["target_results"][0]["observed_value"], 35.0)
+        build_snapshot.assert_called_once_with("cn")
+
+        self.assertEqual(self.client.get("/api/v1/alerts/triggers").json()["total"], 0)
+        self.assertEqual(self.client.get("/api/v1/alerts/notifications").json()["total"], 0)
+
     def test_dry_run_price_cross_uses_mocked_quote_and_does_not_write_history(self) -> None:
         rule = self._create_rule()
 
@@ -529,6 +936,9 @@ class AlertApiTestCase(unittest.TestCase):
         payload = resp.json()
         self.assertFalse(payload["triggered"])
         self.assertEqual(payload["status"], "evaluation_error")
+        self.assertEqual(payload["evaluated_count"], 1)
+        self.assertEqual(payload["failed_count"], 1)
+        self.assertEqual(payload["skipped_count"], 0)
         self.assertNotIn("secret-token", payload["message"])
         self.assertNotIn("example.com/webhook", payload["message"])
 
@@ -672,8 +1082,18 @@ class AlertApiTestCase(unittest.TestCase):
             resp = self.client.post(f"/api/v1/alerts/rules/{rule['id']}/test")
 
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.json()["status"], "not_triggered")
-        self.assertFalse(resp.json()["triggered"])
+        payload = resp.json()
+        self.assertEqual(payload["status"], "not_triggered")
+        self.assertFalse(payload["triggered"])
+        self.assertIsNone(payload["observed_value"])
+        self.assertEqual(payload["evaluated_count"], 1)
+        self.assertEqual(payload["skipped_count"], 1)
+        self.assertEqual(payload["degraded_count"], 0)
+        self.assertEqual(payload["failed_count"], 0)
+        self.assertEqual(payload["message"], "No realtime quote available")
+        self.assertEqual(len(payload["target_results"]), 1)
+        self.assertEqual(payload["target_results"][0]["record_status"], "skipped")
+        self.assertEqual(payload["target_results"][0]["message"], "No realtime quote available")
 
     def test_legacy_json_config_is_not_rewritten(self) -> None:
         before = self.env_path.read_text(encoding="utf-8")
@@ -718,6 +1138,9 @@ class AlertApiTestCase(unittest.TestCase):
         self.assertEqual(trigger_payload["total"], 1)
         self.assertNotIn("secret-token", str(trigger_payload))
         self.assertNotIn("example.com/hook", str(trigger_payload))
+        self.assertIsNone(trigger_payload["items"][0]["market_phase_summary"])
+        self.assertIsNone(trigger_payload["items"][0]["analysis_context_pack_overview"])
+        self.assertEqual(trigger_payload["items"][0]["analysis_visibility_source"], "legacy_text")
 
         notification_resp = self.client.get("/api/v1/alerts/notifications", params={"channel": "wechat"})
         self.assertEqual(notification_resp.status_code, 200)
@@ -726,6 +1149,57 @@ class AlertApiTestCase(unittest.TestCase):
         self.assertTrue(notification_payload["items"][0]["retryable"])
         self.assertNotIn("secret-token", str(notification_payload))
         self.assertNotIn("example.com/webhook", str(notification_payload))
+
+    def test_trigger_query_derives_analysis_visibility_from_json_diagnostics(self) -> None:
+        rule = self._create_rule()
+        diagnostics = {
+            "existing": "keep",
+            "analysis_visibility": {
+                "source": "analysis_history_snapshot",
+                "market_phase_summary": {
+                    "phase": "postmarket",
+                    "market": "cn",
+                    "trigger_source": "alert",
+                    "is_partial_bar": False,
+                },
+                "analysis_context_pack_overview": {
+                    "pack_version": "1.0",
+                    "subject": {"code": "600519", "market": "cn"},
+                    "data_quality": {
+                        "overall_score": 88,
+                        "level": "good",
+                        "limitations": ["news: missing"],
+                    },
+                    "blocks": [
+                        {"key": "quote", "label": "行情", "status": "available"},
+                        {"key": "news", "label": "新闻", "status": "missing"},
+                    ],
+                },
+            },
+        }
+        with self.db.get_session() as session:
+            session.add(
+                AlertTriggerRecord(
+                    rule_id=rule["id"],
+                    target="600519",
+                    observed_value=1810.0,
+                    threshold=1800.0,
+                    reason="breakout",
+                    data_source="unit-test",
+                    triggered_at=datetime(2026, 1, 1, 9, 30),
+                    status="triggered",
+                    diagnostics=json.dumps(diagnostics),
+                )
+            )
+            session.commit()
+
+        resp = self.client.get("/api/v1/alerts/triggers", params={"page": 1, "page_size": 10})
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        item = resp.json()["items"][0]
+        self.assertEqual(item["analysis_visibility_source"], "analysis_history_snapshot")
+        self.assertEqual(item["market_phase_summary"]["phase"], "postmarket")
+        self.assertEqual(item["analysis_context_pack_overview"]["data_quality"]["level"], "good")
 
     def test_alert_cooldowns_table_create_all_is_idempotent(self) -> None:
         constraint_names = {constraint.name for constraint in AlertCooldownRecord.__table__.constraints}

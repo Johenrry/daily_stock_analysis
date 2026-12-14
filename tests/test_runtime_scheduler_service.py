@@ -1,0 +1,1582 @@
+# -*- coding: utf-8 -*-
+"""Regression tests for RuntimeSchedulerService scheduling ownership."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from src.notification_capabilities import get_channel_profile
+from src.services.runtime_scheduler import (
+    CLI_SCHEDULER_OWNER_ENV,
+    DEFAULT_RUNTIME_SCHEDULER_TIMEOUT_SECONDS,
+    RUNTIME_SCHEDULER_ARGS_ENV,
+    RUNTIME_SCHEDULER_CHILD_ENV,
+    RUNTIME_SCHEDULER_FORCE_ENABLED_ENV,
+    RUNTIME_SCHEDULER_RUN_IMMEDIATELY_ENV,
+    RUNTIME_SCHEDULER_SUPPRESS_START_ENV,
+    RUNTIME_SCHEDULER_TIMEOUT_ENV,
+    RuntimeSchedulerService,
+    WORKER_EXIT_GRACE_SECONDS,
+    _run_scheduled_analysis_process,
+)
+
+
+class _FakeJob:
+    def __init__(self, schedule_module):
+        self._schedule_module = schedule_module
+        self.next_run = datetime(2026, 1, 1, 18, 0, 0)
+        self.at_time = None
+        self.job_func = None
+
+    @property
+    def day(self):
+        return self
+
+    def at(self, value):
+        self.at_time = value
+        hour, minute = [int(part) for part in value.split(":")]
+        self.next_run = datetime(2026, 1, 1, hour, minute, 0)
+        return self
+
+    def do(self, fn):
+        self.job_func = fn
+        self._schedule_module.jobs.append(self)
+        return self
+
+
+class _FakeScheduleModule:
+    def __init__(self):
+        self.jobs = []
+
+    def every(self):
+        return _FakeJob(self)
+
+    def get_jobs(self):
+        return list(self.jobs)
+
+    def run_pending(self):
+        for job in list(self.jobs):
+            job.job_func()
+
+    def cancel_job(self, job):
+        if job in self.jobs:
+            self.jobs.remove(job)
+
+
+class _NoopThread:
+    def __init__(self, target=None, **kwargs):
+        self.target = target
+        self.kwargs = kwargs
+
+    def start(self):
+        return None
+
+    def is_alive(self):
+        return False
+
+
+class _SynchronousThread(_NoopThread):
+    def start(self):
+        if self.target is not None:
+            self.target()
+
+
+_BLOCKING_THREAD_RELEASE = threading.Event()
+
+
+def _blocking_thread_runner(config, args, stock_codes):
+    _BLOCKING_THREAD_RELEASE.wait(timeout=5)
+    return True
+
+
+def _blocking_spawn_runner(result_queue, stock_codes, schedule_args_overrides):
+    time.sleep(10)
+
+
+def _successful_spawn_runner(result_queue, stock_codes, schedule_args_overrides):
+    result_queue.put({"success": True, "error": None})
+
+
+def _large_failure_spawn_runner(result_queue, stock_codes, schedule_args_overrides):
+    result_queue.put({"success": False, "error": "x" * (1024 * 1024)})
+
+
+def _exit_with_live_descendant_spawn_runner(result_queue, stock_codes, schedule_args_overrides):
+    os.setsid()
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    pid_file = Path(os.environ["DSA_TEST_DESCENDANT_PID_FILE"])
+    pid_file.write_text(f"{os.getpid()} {child.pid}", encoding="utf-8")
+
+
+def _block_with_isolated_descendant_spawn_runner(result_queue, stock_codes, schedule_args_overrides):
+    os.setsid()
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    pid_file = Path(os.environ["DSA_TEST_DESCENDANT_PID_FILE"])
+    pid_file.write_text(f"{os.getpid()} {child.pid}", encoding="utf-8")
+    time.sleep(30)
+
+
+class RuntimeSchedulerServiceTestCase(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX session-isolation regression")
+    def test_worker_fails_before_analysis_when_posix_session_isolation_fails(self) -> None:
+        # patch.dict restores the parent environment after the worker entry
+        # sets (and never unsets) the child marker itself: an unwrapped call
+        # leaks ``DSA_RUNTIME_SCHEDULER_CHILD`` into sibling tests of the same
+        # pytest process (CI backend-tests regression at the spawn-mark test).
+        with patch.dict(os.environ), patch(
+            "src.services.runtime_scheduler.os.setsid",
+            side_effect=OSError("not permitted"),
+        ), patch(
+            "src.services.runtime_scheduler.os.getsid",
+            return_value=101,
+        ), patch(
+            "src.services.runtime_scheduler.os.getpid",
+            return_value=202,
+        ):
+            with self.assertRaisesRegex(OSError, "not permitted"):
+                _run_scheduled_analysis_process(MagicMock(), None, {})
+
+    def test_child_restores_due_occurrence_and_returns_skip_status(self) -> None:
+        due = datetime(2026, 10, 2, 18)
+        queue = MagicMock()
+        worker = MagicMock()
+        worker._run_analysis_locked.return_value = True
+        worker._last_error = None
+        worker._last_skip_reason = "scheduled_occurrence_already_claimed"
+        with patch(
+            "src.services.runtime_scheduler.os.setsid",
+            create=not hasattr(os, "setsid"),
+        ), patch(
+            "src.services.runtime_scheduler.RuntimeSchedulerService", return_value=worker,
+        ) as service_type:
+            _run_scheduled_analysis_process(queue, None, {"_scheduled_for": due.isoformat(), "no_notify": True})
+        service_type.assert_called_once_with(schedule_args_overrides={"no_notify": True})
+        worker._run_analysis_locked.assert_called_once_with(None, scheduled_for=due)
+        self.assertEqual(queue.put.call_args.args[0]["skipped"], "scheduled_occurrence_already_claimed")
+
+    def test_spawn_child_marks_runtime_scheduler_child_env(self) -> None:
+        """OR-COR-84d93ecb: the spawn child entry self-marks the process.
+
+        The Web/API scheduler runs each analysis in a fresh ``spawn`` child
+        that cannot reuse the parent's WeCom long-connection singleton.
+        Downstream lazy-connect paths (the push sender) need a reliable
+        in-child marker to refuse starting a SECOND connection for the same
+        bot id — which would authenticate successfully and kick the parent's
+        conversation connection off the air.
+        """
+        queue = MagicMock()
+        worker = MagicMock()
+        worker._run_analysis_locked.return_value = True
+        worker._last_error = None
+        worker._last_skip_reason = None
+        # Same-process leak defense: the marker is set inside the worker and
+        # never unset, so any sibling test invoking the worker entry without
+        # an env guard leaves ``DSA_RUNTIME_SCHEDULER_CHILD`` behind for the
+        # rest of the pytest process (CI backend-tests regression). Pop the
+        # leftover before snapshotting so this test measures its own
+        # mark/restore behavior deterministically.
+        os.environ.pop(RUNTIME_SCHEDULER_CHILD_ENV, None)
+        # os.setsid only exists on posix (the child entry calls it there);
+        # create=True keeps this regression runnable on Windows too.
+        with patch.dict(os.environ, {}, clear=False), patch(
+            "src.services.runtime_scheduler.os.setsid",
+            create=not hasattr(os, "setsid"),
+        ), patch(
+            "src.services.runtime_scheduler.RuntimeSchedulerService",
+            return_value=worker,
+        ):
+            _run_scheduled_analysis_process(queue, None, {})
+            self.assertEqual(
+                os.environ.get(RUNTIME_SCHEDULER_CHILD_ENV), "1",
+                "spawn child process did not mark itself as a scheduler child",
+            )
+        # patch.dict restores the parent environment: the Web/API main
+        # process itself must never carry the child marker.
+        self.assertIsNone(os.environ.get(RUNTIME_SCHEDULER_CHILD_ENV))
+
+    def test_analysis_timeout_reads_current_environment_with_safe_bounds(self) -> None:
+        service = RuntimeSchedulerService()
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                service._analysis_timeout_seconds(),
+                DEFAULT_RUNTIME_SCHEDULER_TIMEOUT_SECONDS,
+            )
+
+        for value, expected in (
+            ("0", 60),
+            ("59", 60),
+            ("60", 60),
+            ("600", 600),
+            ("invalid", DEFAULT_RUNTIME_SCHEDULER_TIMEOUT_SECONDS),
+        ):
+            with self.subTest(value=value), patch.dict(
+                os.environ,
+                {RUNTIME_SCHEDULER_TIMEOUT_ENV: value},
+                clear=True,
+            ):
+                self.assertEqual(service._analysis_timeout_seconds(), expected)
+
+    def test_run_analysis_args_include_workers(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        seen_args = []
+
+        def runner(config_arg, args, stock_codes):
+            seen_args.append(args)
+
+        service = RuntimeSchedulerService(
+            config_provider=lambda: config,
+            task_runner=runner,
+        )
+        service._reload_config = lambda: config
+
+        service._run_analysis_once()
+
+        self.assertEqual(len(seen_args), 1)
+        self.assertTrue(hasattr(seen_args[0], "workers"))
+        self.assertIsNone(seen_args[0].workers)
+
+    def test_run_analysis_args_preserve_startup_schedule_flags(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        seen_args = []
+
+        def runner(config_arg, args, stock_codes):
+            seen_args.append(args)
+
+        service = RuntimeSchedulerService(
+            config_provider=lambda: config,
+            task_runner=runner,
+            schedule_args_overrides={
+                "no_notify": True,
+                "no_market_review": True,
+                "dry_run": True,
+                "force_run": True,
+                "single_notify": True,
+                "no_context_snapshot": True,
+                "workers": 3,
+                "serve": True,
+            },
+        )
+        service._reload_config = lambda: config
+
+        service._run_analysis_once()
+
+        self.assertEqual(len(seen_args), 1)
+        self.assertTrue(seen_args[0].no_notify)
+        self.assertTrue(seen_args[0].no_market_review)
+        self.assertTrue(seen_args[0].dry_run)
+        self.assertTrue(seen_args[0].force_run)
+        self.assertTrue(seen_args[0].single_notify)
+        self.assertTrue(seen_args[0].no_context_snapshot)
+        self.assertEqual(seen_args[0].workers, 3)
+        self.assertFalse(seen_args[0].serve)
+        self.assertTrue(seen_args[0].serve_only)
+
+    def test_default_runner_does_not_mark_failed_analysis_return_success(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        service._reload_config = lambda: config
+
+        with patch("main.run_full_analysis", return_value=False) as run_full_analysis:
+            service._run_analysis_once()
+
+        run_full_analysis.assert_called_once()
+        self.assertTrue(run_full_analysis.call_args.kwargs["raise_errors"])
+        status = service.status()
+        self.assertIsNone(status["last_success_at"])
+        self.assertIn("reported failure", status["last_error"])
+
+    def test_run_now_rejects_when_analysis_is_already_running(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        service._run_lock.acquire()
+        try:
+            result = service.run_now()
+        finally:
+            service._run_lock.release()
+
+        self.assertFalse(result["accepted"])
+        self.assertTrue(result["running"])
+        self.assertEqual(result["reason"], "analysis_already_running")
+        status = service.status()
+        self.assertEqual(status["last_skip_reason"], "analysis_already_running")
+        self.assertIsNotNone(status["last_skipped_at"])
+
+    def test_run_now_runs_analysis_with_default_stock_scope(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        service._analysis_process_target = _successful_spawn_runner
+        result = service.run_now()
+
+        self.assertTrue(result["accepted"])
+        deadline = time.monotonic() + 4
+        while service.status()["last_success_at"] is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        status = service.status()
+        self.assertFalse(status["running"])
+        self.assertIsNotNone(status["last_run_at"])
+        self.assertIsNotNone(status["last_success_at"])
+        self.assertIsNone(status["last_error"])
+
+    def test_blocked_scheduled_analysis_times_out_and_allows_next_run(self) -> None:
+        fake_schedule = _FakeScheduleModule()
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        service = RuntimeSchedulerService(
+            config_provider=lambda: config,
+            task_runner=_blocking_thread_runner,
+        )
+        service._reload_config = lambda: config
+        service._analysis_process_target = _blocking_spawn_runner
+        service._analysis_timeout_seconds = lambda: 1
+
+        with patch.dict(sys.modules, {"schedule": fake_schedule}), patch(
+            "src.services.runtime_scheduler.threading.Thread",
+            _NoopThread,
+        ):
+            service.reconcile_from_config()
+
+        callback_returned = threading.Event()
+        trigger = threading.Thread(
+            target=lambda: (fake_schedule.run_pending(), callback_returned.set()),
+            daemon=True,
+        )
+        _BLOCKING_THREAD_RELEASE.clear()
+        trigger.start()
+        try:
+            self.assertTrue(
+                callback_returned.wait(timeout=0.5),
+                "the scheduler callback remained blocked by analysis",
+            )
+
+            deadline = time.monotonic() + 10
+            while service.status()["last_error"] is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+            status = service.status()
+            self.assertFalse(status["running"])
+            self.assertIn("timed out after 1s", status["last_error"])
+
+            service._analysis_process_target = _successful_spawn_runner
+            # The recovery assertion is about releasing the run lock, not
+            # whether a spawn interpreter can import dependencies within 1s.
+            service._analysis_timeout_seconds = lambda: 5
+            self.assertTrue(service.run_now()["accepted"])
+
+            deadline = time.monotonic() + 10
+            while service.status()["last_success_at"] is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+            status = service.status()
+            self.assertFalse(status["running"])
+            self.assertIsNotNone(status["last_success_at"])
+            self.assertIsNone(status["last_error"])
+        finally:
+            _BLOCKING_THREAD_RELEASE.set()
+            trigger.join(timeout=5)
+
+    def test_stop_terminates_active_analysis_worker(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        service._analysis_process_target = _blocking_spawn_runner
+
+        self.assertTrue(service.run_now()["accepted"])
+        deadline = time.monotonic() + 5
+        while service.status()["last_run_at"] is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIsNotNone(service.status()["last_run_at"])
+
+        service.stop()
+
+        deadline = time.monotonic() + 5
+        while service.status()["running"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(service.status()["running"])
+
+    def test_stop_does_not_record_expected_worker_termination_as_error(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        service._analysis_process_target = _blocking_spawn_runner
+
+        self.assertTrue(service.run_now()["accepted"])
+        deadline = time.monotonic() + 5
+        while service.status()["last_run_at"] is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIsNotNone(service.status()["last_run_at"])
+
+        service.stop()
+
+        deadline = time.monotonic() + 5
+        while service.status()["running"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        status = service.status()
+        self.assertFalse(status["running"])
+        self.assertIsNone(status["last_error"])
+
+    def test_stale_scheduled_callback_cannot_start_after_stop(self) -> None:
+        fake_schedule = _FakeScheduleModule()
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+
+        with patch.dict(sys.modules, {"schedule": fake_schedule}), patch(
+            "src.services.runtime_scheduler.threading.Thread",
+            _NoopThread,
+        ):
+            service.start()
+
+        callback = fake_schedule.get_jobs()[0].job_func
+        service.stop()
+
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context"
+        ) as get_context:
+            self.assertFalse(callback())
+
+        get_context.assert_not_called()
+        self.assertFalse(service.status()["running"])
+
+    def test_watchdog_reads_large_worker_result_before_joining(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        service._analysis_process_target = _large_failure_spawn_runner
+        service._analysis_timeout_seconds = lambda: 2
+
+        self.assertTrue(service.run_now()["accepted"])
+        deadline = time.monotonic() + 5
+        while service.status()["last_error"] is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        self.assertTrue(service.status()["last_error"].startswith("x"))
+
+    def test_keeps_success_result_when_worker_needs_cleanup(self) -> None:
+        service = RuntimeSchedulerService(config_provider=lambda: SimpleNamespace())
+        context = MagicMock()
+        process = context.Process.return_value
+        process.is_alive.return_value = True
+        context.Queue.return_value.get.return_value = {"success": True}
+
+        with patch("src.services.runtime_scheduler.multiprocessing.get_context", return_value=context), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ) as terminate:
+            service._run_analysis_with_watchdog()
+
+        terminate.assert_called_once_with(process)
+        self.assertIsNotNone(service.status()["last_success_at"])
+        self.assertIsNone(service.status()["last_error"])
+
+    def test_worker_flushes_result_queue_after_put(self) -> None:
+        queue = MagicMock()
+        worker = MagicMock()
+        worker._run_analysis_locked.return_value = True
+        worker._last_error = None
+        worker._last_skip_reason = None
+        with patch.dict(os.environ), patch(
+            "src.services.runtime_scheduler.os.setsid",
+            create=not hasattr(os, "setsid"),
+        ), patch(
+            "src.services.runtime_scheduler.RuntimeSchedulerService", return_value=worker,
+        ):
+            _run_scheduled_analysis_process(queue, None, {})
+        queue.put.assert_called_once()
+        queue.close.assert_called_once()
+        queue.join_thread.assert_called_once()
+
+    def test_watchdog_preserves_result_and_terminates_slow_exiting_worker(self) -> None:
+        for worker_result, expected_success_set, expected_error in (
+            ({"success": True, "error": None, "skipped": None}, True, None),
+            ({"success": False, "error": "upstream error", "skipped": None}, False, "upstream error"),
+        ):
+            config = SimpleNamespace(stock_list=["600519"])
+            service = RuntimeSchedulerService(config_provider=lambda: config)
+            join_timeouts = []
+
+            class _SlowExitProcess:
+                def __init__(self, *args, **kwargs):
+                    self.pid = 515151
+                    self.exitcode = None
+                    self._alive = True
+
+                def start(self) -> None:
+                    return None
+
+                def is_alive(self) -> bool:
+                    return self._alive
+
+                def join(self, timeout=None) -> None:
+                    join_timeouts.append(timeout)
+
+                def terminate(self) -> None:
+                    self._alive = False
+
+                def kill(self) -> None:
+                    self._alive = False
+
+            class _ResultQueue:
+                def get(self, timeout=None):
+                    return dict(worker_result)
+
+                def cancel_join_thread(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+            fake_context = SimpleNamespace(
+                Queue=lambda: _ResultQueue(),
+                Process=_SlowExitProcess,
+            )
+
+            with patch(
+                "src.services.runtime_scheduler.multiprocessing.get_context",
+                return_value=fake_context,
+            ), patch(
+                "src.services.runtime_scheduler._terminate_analysis_process_tree",
+            ) as terminate_tree:
+                self.assertTrue(service._run_lock.acquire(blocking=False))
+                service._run_analysis_with_watchdog(["600519"], lock_held=True)
+
+            terminate_tree.assert_called_once()
+            self.assertEqual(join_timeouts, [WORKER_EXIT_GRACE_SECONDS])
+            status = service.status()
+            self.assertEqual(status["last_error"], expected_error)
+            if expected_success_set:
+                self.assertIsNotNone(status["last_success_at"])
+            else:
+                self.assertIsNone(status["last_success_at"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group regression")
+    def test_worker_exit_without_result_terminates_remaining_process_group(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        service._analysis_process_target = _exit_with_live_descendant_spawn_runner
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pid_file = Path(temp_dir) / "descendant.pid"
+            process_group_id = None
+            child_pid = None
+            try:
+                with patch.dict(
+                    os.environ,
+                    {"DSA_TEST_DESCENDANT_PID_FILE": str(pid_file)},
+                ):
+                    self.assertTrue(service.run_now()["accepted"])
+                    deadline = time.monotonic() + 5
+                    while not pid_file.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(pid_file.exists())
+                    process_group_id, child_pid = [
+                        int(value) for value in pid_file.read_text(encoding="utf-8").split()
+                    ]
+
+                    while service.status()["running"] and time.monotonic() < deadline:
+                        time.sleep(0.05)
+
+                self.assertFalse(service.status()["running"])
+                self.assertIn("exited without a result", service.status()["last_error"])
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                if process_group_id is not None:
+                    try:
+                        os.killpg(process_group_id, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-tree regression")
+    def test_stop_terminates_descendant_in_a_nested_process_group(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        service._analysis_process_target = _block_with_isolated_descendant_spawn_runner
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pid_file = Path(temp_dir) / "descendant.pid"
+            process_group_id = None
+            child_pid = None
+            try:
+                with patch.dict(
+                    os.environ,
+                    {"DSA_TEST_DESCENDANT_PID_FILE": str(pid_file)},
+                ):
+                    self.assertTrue(service.run_now()["accepted"])
+                    deadline = time.monotonic() + 5
+                    while not pid_file.exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue(pid_file.exists())
+                    process_group_id, child_pid = [
+                        int(value) for value in pid_file.read_text(encoding="utf-8").split()
+                    ]
+
+                    service.stop()
+                    while service.status()["running"] and time.monotonic() < deadline:
+                        time.sleep(0.05)
+
+                self.assertFalse(service.status()["running"])
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                for group_id in (child_pid, process_group_id):
+                    if group_id is None:
+                        continue
+                    try:
+                        os.killpg(group_id, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_run_now_uses_shared_lock_across_service_instances(self) -> None:
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+        )
+        primary_service = RuntimeSchedulerService(config_provider=lambda: config)
+        secondary_service = RuntimeSchedulerService(config_provider=lambda: config)
+
+        self.assertIs(primary_service._run_lock, secondary_service._run_lock)
+
+        primary_service._run_lock.acquire()
+        try:
+            result = secondary_service.run_now()
+        finally:
+            primary_service._run_lock.release()
+
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["running"], True)
+        self.assertEqual(result["reason"], "analysis_already_running")
+        status = secondary_service.status()
+        self.assertEqual(status["last_skip_reason"], "analysis_already_running")
+        self.assertIsNotNone(status["last_skipped_at"])
+
+    def test_run_now_endpoint_returns_conflict_when_scheduler_is_busy(self) -> None:
+        from api.v1.endpoints.system_config import run_scheduler_now
+
+        scheduler = MagicMock()
+        scheduler.run_now.return_value = {
+            "accepted": False,
+            "running": True,
+            "reason": "analysis_already_running",
+        }
+
+        with self.assertRaises(HTTPException) as captured:
+            run_scheduler_now(scheduler=scheduler)
+
+        self.assertEqual(captured.exception.status_code, 409)
+        self.assertEqual(captured.exception.detail["error"], "scheduler_busy")
+        self.assertEqual(captured.exception.detail["reason"], "analysis_already_running")
+
+    def test_reconcile_replaces_daily_jobs_without_triggering_old_jobs(self) -> None:
+        fake_schedule = _FakeScheduleModule()
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["09:20"],
+        )
+        calls = []
+
+        def runner(config_arg, args, stock_codes):
+            calls.append("run")
+
+        service = RuntimeSchedulerService(
+            config_provider=lambda: config,
+            task_runner=runner,
+        )
+        service._reload_config = lambda: config
+
+        with patch.object(
+            service,
+            "_start_analysis_watchdog",
+            side_effect=lambda stock_codes=None, **kwargs: calls.append("run") or True,
+        ), patch.dict(sys.modules, {"schedule": fake_schedule}), patch(
+            "src.services.runtime_scheduler.threading.Thread",
+            _NoopThread,
+        ):
+            service.reconcile_from_config()
+            old_jobs = fake_schedule.get_jobs()
+            self.assertEqual([job.at_time for job in old_jobs], ["09:20"])
+
+            config.schedule_times = ["15:10"]
+            service.reconcile_from_config()
+
+            self.assertEqual([job.at_time for job in fake_schedule.get_jobs()], ["15:10"])
+            self.assertNotIn(old_jobs[0], fake_schedule.get_jobs())
+
+            fake_schedule.run_pending()
+
+        self.assertEqual(calls, ["run"])
+
+    def test_initial_reconcile_can_run_immediately_once(self) -> None:
+        fake_schedule = _FakeScheduleModule()
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["09:20"],
+        )
+        calls = []
+
+        def runner(config_arg, args, stock_codes):
+            calls.append("run")
+
+        service = RuntimeSchedulerService(
+            config_provider=lambda: config,
+            task_runner=runner,
+        )
+        service._reload_config = lambda: config
+
+        with patch.object(
+            service,
+            "_start_analysis_watchdog",
+            side_effect=lambda stock_codes=None, **kwargs: calls.append("run") or True,
+        ), patch.dict(sys.modules, {"schedule": fake_schedule}), patch(
+            "src.services.runtime_scheduler.threading.Thread",
+            _NoopThread,
+        ):
+            service.reconcile_from_config(run_immediately=True)
+            config.schedule_times = ["15:10"]
+            service.reconcile_from_config()
+
+        self.assertEqual(calls, ["run"])
+
+    def test_background_task_active_requires_live_registered_scheduler(self) -> None:
+        service = RuntimeSchedulerService()
+        service._enabled = True
+        service._scheduler = SimpleNamespace(
+            _background_tasks=[{"name": "agent_event_monitor"}],
+        )
+        service._thread = SimpleNamespace(is_alive=lambda: True)
+
+        self.assertTrue(service.is_background_task_active("agent_event_monitor"))
+        self.assertFalse(service.is_background_task_active("missing"))
+
+        service._thread = SimpleNamespace(is_alive=lambda: False)
+        self.assertFalse(service.is_background_task_active("agent_event_monitor"))
+
+    def test_start_registers_event_monitor_background_task(self) -> None:
+        class _FakeScheduler:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.background_tasks = []
+                self.daily_task = None
+                self.daily_task_run_immediately = None
+                self._jobs = []
+
+            def set_daily_task(self, task, run_immediately: bool) -> None:
+                self.daily_task = task
+                self.daily_task_run_immediately = run_immediately
+
+            def add_background_task(
+                self,
+                task: callable,
+                interval_seconds: int,
+                run_immediately: bool,
+                name: str | None = None,
+            ) -> None:
+                self.background_tasks.append({
+                    "task": task,
+                    "interval_seconds": interval_seconds,
+                    "run_immediately": run_immediately,
+                    "name": name,
+                })
+
+            def run(self) -> None:
+                return None
+
+            def stop(self) -> None:
+                return None
+
+            @property
+            def schedule(self):
+                class _Namespace:
+                    @staticmethod
+                    def get_jobs():
+                        return []
+
+                return _Namespace
+
+            @property
+            def schedule_time(self):
+                return self.kwargs.get("schedule_time")
+
+        fake_worker = MagicMock()
+        fake_worker.run_once.return_value = {"triggered": 2}
+
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+            agent_event_monitor_enabled=True,
+            agent_event_monitor_interval_minutes=7,
+        )
+
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        service._reload_config = lambda: config
+
+        with patch(
+            "src.services.runtime_scheduler.Scheduler",
+            _FakeScheduler,
+        ), patch(
+            "src.services.runtime_scheduler.threading.Thread",
+            _NoopThread,
+        ), patch("src.services.alert_worker.AlertWorker", return_value=fake_worker):
+            service.start()
+
+        scheduler = service._scheduler
+        self.assertIsNotNone(scheduler)
+        self.assertEqual(len(scheduler.background_tasks), 1)  # type: ignore[attr-defined]
+        self.assertEqual(scheduler.background_tasks[0]["name"], "agent_event_monitor")  # type: ignore[index]
+        self.assertEqual(scheduler.background_tasks[0]["interval_seconds"], 7 * 60)  # type: ignore[index]
+        self.assertEqual(scheduler.background_tasks[0]["run_immediately"], True)  # type: ignore[index]
+        scheduler.background_tasks[0]["task"]()  # type: ignore[index]
+        fake_worker.run_once.assert_called_once()
+
+    def test_rebuild_reuses_event_monitor_without_immediate_rerun(self) -> None:
+        schedulers = []
+
+        class _FakeScheduler:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.background_tasks = []
+                self.daily_task = None
+                self.daily_task_run_immediately = None
+                self._jobs = []
+                schedulers.append(self)
+
+            def set_daily_task(self, task, run_immediately: bool) -> None:
+                self.daily_task = task
+                self.daily_task_run_immediately = run_immediately
+
+            def add_background_task(
+                self,
+                task: callable,
+                interval_seconds: int,
+                run_immediately: bool,
+                name: str | None = None,
+            ) -> None:
+                self.background_tasks.append({
+                    "task": task,
+                    "interval_seconds": interval_seconds,
+                    "run_immediately": run_immediately,
+                    "name": name,
+                })
+
+            def run(self) -> None:
+                return None
+
+            def stop(self) -> None:
+                return None
+
+            @property
+            def schedule(self):
+                class _Namespace:
+                    @staticmethod
+                    def get_jobs():
+                        return []
+
+                return _Namespace
+
+            @property
+            def schedule_time(self):
+                return self.kwargs.get("schedule_time")
+
+        fake_worker = MagicMock()
+        fake_worker.run_once.return_value = {"triggered": 0}
+
+        config = SimpleNamespace(
+            schedule_enabled=True,
+            schedule_time="18:00",
+            schedule_times=["18:00"],
+            agent_event_monitor_enabled=True,
+            agent_event_monitor_interval_minutes=7,
+        )
+
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        service._reload_config = lambda: config
+
+        with patch(
+            "src.services.runtime_scheduler.Scheduler",
+            _FakeScheduler,
+        ), patch(
+            "src.services.runtime_scheduler.threading.Thread",
+            _NoopThread,
+        ), patch("src.services.alert_worker.AlertWorker", return_value=fake_worker) as worker_cls:
+            service.reconcile_from_config()
+            config.schedule_times = ["19:00"]
+            config.agent_event_monitor_interval_minutes = 11
+            service.reconcile_from_config()
+            config.schedule_times = ["20:00"]
+            service.reconcile_from_config()
+
+        self.assertEqual(worker_cls.call_count, 1)
+        self.assertEqual(len(schedulers), 3)
+        first_task = schedulers[0].background_tasks[0]
+        second_task = schedulers[1].background_tasks[0]
+        third_task = schedulers[2].background_tasks[0]
+        self.assertTrue(first_task["run_immediately"])
+        self.assertFalse(second_task["run_immediately"])
+        self.assertFalse(third_task["run_immediately"])
+        self.assertIs(first_task["task"], second_task["task"])
+        self.assertIs(first_task["task"], third_task["task"])
+        self.assertEqual(second_task["interval_seconds"], 11 * 60)
+        self.assertEqual(third_task["interval_seconds"], 11 * 60)
+
+    def test_force_enabled_survives_time_reconcile_until_explicit_enabled_update(self) -> None:
+        fake_schedule = _FakeScheduleModule()
+        config = SimpleNamespace(
+            schedule_enabled=False,
+            schedule_time="18:00",
+            schedule_times=["09:20"],
+        )
+        service = RuntimeSchedulerService(
+            config_provider=lambda: config,
+            force_enabled=True,
+        )
+
+        with patch.dict(sys.modules, {"schedule": fake_schedule}), patch(
+            "src.services.runtime_scheduler.threading.Thread",
+            _NoopThread,
+        ):
+            service.reconcile_from_config()
+            self.assertTrue(service.status()["enabled"])
+
+            config.schedule_times = ["15:10"]
+            service.reconcile_from_config()
+            self.assertTrue(service.status()["enabled"])
+            self.assertEqual([job.at_time for job in fake_schedule.get_jobs()], ["15:10"])
+
+            service.reconcile_from_config(clear_enabled_override=True)
+            self.assertFalse(service.status()["enabled"])
+            self.assertEqual(fake_schedule.get_jobs(), [])
+
+    def test_lifespan_disables_runtime_scheduler_when_cli_owns_schedule(self) -> None:
+        from api.app import create_app
+
+        events = []
+
+        class FakeRuntimeSchedulerService:
+            def __init__(
+                self,
+                *,
+                owns_schedule=True,
+                force_enabled=False,
+                run_immediately_in_background=False,
+                schedule_args_overrides=None,
+            ):
+                self.owns_schedule = owns_schedule
+                self.force_enabled = force_enabled
+                events.append(("init", owns_schedule, force_enabled, run_immediately_in_background))
+
+            def reconcile_from_config(self, *, run_immediately=False, clear_enabled_override=False):
+                events.append((
+                    "reconcile",
+                    self.owns_schedule,
+                    run_immediately,
+                    clear_enabled_override,
+                ))
+
+            def stop(self):
+                events.append(("stop", self.owns_schedule))
+
+        class FakeSystemConfigService:
+            def __init__(self, runtime_scheduler=None):
+                self.runtime_scheduler = runtime_scheduler
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {CLI_SCHEDULER_OWNER_ENV: "true"},
+            clear=False,
+        ), patch(
+            "src.config.get_config",
+            return_value=SimpleNamespace(schedule_run_immediately=True),
+        ), patch("api.app.RuntimeSchedulerService", FakeRuntimeSchedulerService), patch(
+            "api.app.SystemConfigService",
+            FakeSystemConfigService,
+        ), patch("api.app._schedule_stock_index_background_refresh"):
+            app = create_app(static_dir=Path(temp_dir))
+            with TestClient(app):
+                pass
+
+        self.assertEqual(events, [
+            ("init", False, False, True),
+            ("reconcile", False, False, False),
+            ("stop", False),
+        ])
+
+    def test_lifespan_passes_runtime_scheduler_start_flags(self) -> None:
+        from api.app import create_app
+
+        events = []
+
+        class FakeRuntimeSchedulerService:
+            def __init__(
+                self,
+                *,
+                owns_schedule=True,
+                force_enabled=False,
+                run_immediately_in_background=False,
+                schedule_args_overrides=None,
+            ):
+                events.append(("init", owns_schedule, force_enabled, run_immediately_in_background))
+
+            def reconcile_from_config(self, *, run_immediately=False, clear_enabled_override=False):
+                events.append(("reconcile", run_immediately, clear_enabled_override))
+
+            def stop(self):
+                events.append(("stop",))
+
+        class FakeSystemConfigService:
+            def __init__(self, runtime_scheduler=None):
+                self.runtime_scheduler = runtime_scheduler
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                RUNTIME_SCHEDULER_FORCE_ENABLED_ENV: "true",
+                RUNTIME_SCHEDULER_RUN_IMMEDIATELY_ENV: "true",
+            },
+            clear=False,
+        ), patch("api.app.RuntimeSchedulerService", FakeRuntimeSchedulerService), patch(
+            "api.app.SystemConfigService",
+            FakeSystemConfigService,
+        ), patch("api.app._schedule_stock_index_background_refresh"):
+            app = create_app(static_dir=Path(temp_dir))
+            with TestClient(app):
+                pass
+
+        self.assertEqual(events, [
+            ("init", True, True, True),
+            ("reconcile", True, False),
+            ("stop",),
+        ])
+        self.assertIsNone(os.getenv(RUNTIME_SCHEDULER_FORCE_ENABLED_ENV))
+        self.assertIsNone(os.getenv(RUNTIME_SCHEDULER_RUN_IMMEDIATELY_ENV))
+
+    def test_lifespan_suppresses_initial_start_without_losing_runtime_ownership(self) -> None:
+        from api.app import create_app
+
+        events = []
+
+        class FakeRuntimeSchedulerService:
+            def __init__(
+                self,
+                *,
+                owns_schedule=True,
+                force_enabled=False,
+                run_immediately_in_background=False,
+                schedule_args_overrides=None,
+            ):
+                events.append(("init", owns_schedule, force_enabled, run_immediately_in_background))
+
+            def reconcile_from_config(self, *, run_immediately=False, clear_enabled_override=False):
+                events.append(("reconcile", run_immediately, clear_enabled_override))
+
+            def stop(self):
+                events.append(("stop",))
+
+        class FakeSystemConfigService:
+            def __init__(self, runtime_scheduler=None):
+                self.runtime_scheduler = runtime_scheduler
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {RUNTIME_SCHEDULER_SUPPRESS_START_ENV: "true"},
+            clear=False,
+        ), patch(
+            "src.config.get_config",
+            return_value=SimpleNamespace(schedule_run_immediately=True),
+        ), patch("api.app.RuntimeSchedulerService", FakeRuntimeSchedulerService), patch(
+            "api.app.SystemConfigService",
+            FakeSystemConfigService,
+        ), patch("api.app._schedule_stock_index_background_refresh"):
+            app = create_app(static_dir=Path(temp_dir))
+            with TestClient(app):
+                pass
+
+        self.assertEqual(events, [
+            ("init", True, False, True),
+            ("stop",),
+        ])
+        self.assertIsNone(os.getenv(RUNTIME_SCHEDULER_SUPPRESS_START_ENV))
+
+    def test_lifespan_passes_runtime_scheduler_args_overrides(self) -> None:
+        from api.app import create_app
+
+        events = []
+        runtime_args = {
+            "no_notify": True,
+            "no_market_review": True,
+            "dry_run": True,
+            "force_run": True,
+            "single_notify": True,
+            "no_context_snapshot": True,
+            "workers": 4,
+        }
+
+        class FakeRuntimeSchedulerService:
+            def __init__(
+                self,
+                *,
+                owns_schedule=True,
+                force_enabled=False,
+                run_immediately_in_background=False,
+                schedule_args_overrides=None,
+            ):
+                events.append(("init_args", schedule_args_overrides))
+
+            def reconcile_from_config(self, *, run_immediately=False, clear_enabled_override=False):
+                events.append(("reconcile", run_immediately, clear_enabled_override))
+
+            def stop(self):
+                events.append(("stop",))
+
+        class FakeSystemConfigService:
+            def __init__(self, runtime_scheduler=None):
+                self.runtime_scheduler = runtime_scheduler
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {RUNTIME_SCHEDULER_ARGS_ENV: json.dumps(runtime_args)},
+            clear=False,
+        ), patch(
+            "src.config.get_config",
+            return_value=SimpleNamespace(schedule_run_immediately=True),
+        ), patch("api.app.RuntimeSchedulerService", FakeRuntimeSchedulerService), patch(
+            "api.app.SystemConfigService",
+            FakeSystemConfigService,
+        ), patch("api.app._schedule_stock_index_background_refresh"):
+            app = create_app(static_dir=Path(temp_dir))
+            with TestClient(app):
+                pass
+
+        self.assertEqual(events[0], ("init_args", runtime_args))
+        self.assertIsNone(os.getenv(RUNTIME_SCHEDULER_ARGS_ENV))
+
+    def test_lifespan_uses_configured_run_immediately_without_override(self) -> None:
+        from api.app import create_app
+
+        events = []
+
+        class FakeRuntimeSchedulerService:
+            def __init__(
+                self,
+                *,
+                owns_schedule=True,
+                force_enabled=False,
+                run_immediately_in_background=False,
+                schedule_args_overrides=None,
+            ):
+                events.append(("init", owns_schedule, force_enabled, run_immediately_in_background))
+
+            def reconcile_from_config(self, *, run_immediately=False, clear_enabled_override=False):
+                events.append(("reconcile", run_immediately, clear_enabled_override))
+
+            def stop(self):
+                events.append(("stop",))
+
+        class FakeSystemConfigService:
+            def __init__(self, runtime_scheduler=None):
+                self.runtime_scheduler = runtime_scheduler
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(os.environ, {}, clear=False), patch(
+            "src.config.get_config",
+            return_value=SimpleNamespace(schedule_run_immediately=True),
+        ), patch("api.app.RuntimeSchedulerService", FakeRuntimeSchedulerService), patch(
+            "api.app.SystemConfigService",
+            FakeSystemConfigService,
+        ), patch("api.app._schedule_stock_index_background_refresh"):
+            os.environ.pop(CLI_SCHEDULER_OWNER_ENV, None)
+            os.environ.pop(RUNTIME_SCHEDULER_FORCE_ENABLED_ENV, None)
+            os.environ.pop(RUNTIME_SCHEDULER_RUN_IMMEDIATELY_ENV, None)
+
+            app = create_app(static_dir=Path(temp_dir))
+            with TestClient(app):
+                pass
+
+        self.assertEqual(events, [
+            ("init", True, False, True),
+            ("reconcile", True, False),
+            ("stop",),
+        ])
+
+
+class RuntimeSchedulerWecomRelayTestCase(unittest.TestCase):
+    """OR-COR-a35bdd10: the parent relays deferred wecom reports.
+
+    The spawn child cannot hold the parent's long-connection singleton, so
+    it defers pushes into the module collector and hands them to the parent
+    under ``pending_wecom_reports`` in the worker result dict. The parent —
+    which owns the connection — must deliver each pair after consuming the
+    result, without failing the analysis when delivery is impossible.
+    """
+
+    def _service_with_watchdog_result(self, queue_result, *, config):
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        context = MagicMock()
+        process = context.Process.return_value
+        process.is_alive.return_value = True
+        context.Queue.return_value.get.return_value = queue_result
+        return service, context
+
+    def test_parent_relays_pending_wecom_reports_to_running_client(self) -> None:
+        client = MagicMock()
+        client.is_running = True
+        client.send_to_chat.return_value = True
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.send_to_chat.assert_called_once_with("chat-push-1", "report body")
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_lazily_starts_stopped_client(self) -> None:
+        """uvicorn 直启形态（OR-COR-a35bdd10 深化）：父进程客户端未运行时
+        relay 必须带锁代启连接并投递。
+
+        ``uvicorn server:app``（server.py 文档化的启动方式）不经过
+        main.start_bot_stream_clients，父进程长连接从未被启动——父进程
+        此时是唯一能安全建连的进程（子进程已被守卫禁止建连），relay 的
+        正确职责从"不代启"变为"父进程负责确保连接"。
+        """
+        client = MagicMock()
+        client.is_running = False
+        client.start_background.return_value = True
+        client.wait_for_auth_ready.return_value = True
+        client.send_to_chat.return_value = True
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.start_background.assert_called_once()
+        client.wait_for_auth_ready.assert_called_once()
+        client.send_to_chat.assert_called_once_with("chat-push-1", "report body")
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_gives_up_when_lazy_start_fails(self) -> None:
+        """代启失败（SDK 缺失/认证放弃）：log warning 放弃，不标失败调度。"""
+        client = MagicMock()
+        client.is_running = False
+        client.start_background.return_value = False
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.start_background.assert_called_once()
+        client.send_to_chat.assert_not_called()
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_does_not_start_a_stopped_client(self) -> None:
+        """子进程纵深防御：runtime-scheduler spawn 子进程内 relay 绝不代启
+        （同 Bot ID 第二条连接会踢掉父进程会话）。
+
+        语义修订（OR-COR-a35bdd10 深化）：本用例原断言"父进程未运行时
+        永不代启"；uvicorn 直启形态下父进程是唯一能安全建连的进程，
+        该分支已改为父进程带锁代启（见
+        ``test_parent_relay_lazily_starts_stopped_client``）——"绝不代启"
+        保留在子进程守卫这层纵深防御上。
+        """
+        client = MagicMock()
+        client.is_running = False
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ), patch.dict(
+            os.environ, {RUNTIME_SCHEDULER_CHILD_ENV: "1"}
+        ):
+            service._run_analysis_with_watchdog()
+
+        client.send_to_chat.assert_not_called()
+        client.start_background.assert_not_called()
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_skipped_when_wecom_aibot_disabled(self) -> None:
+        client = MagicMock()
+        factory = MagicMock(return_value=client)
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            factory,
+        ):
+            service._run_analysis_with_watchdog()
+
+        factory.assert_not_called()
+        client.send_to_chat.assert_not_called()
+
+    def test_parent_relay_swallows_per_item_send_failures(self) -> None:
+        """投递失败只记日志：不得把成功完成的调度分析标成失败。"""
+        client = MagicMock()
+        client.is_running = True
+        client.send_to_chat.side_effect = Exception("connection lost")
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", "report body")],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_chunks_oversized_wecom_report_within_declared_limit(self) -> None:
+        """OR-COR-1f63b4e7: the relay must chunk oversized deferred reports.
+
+        The sender chunks at the capability table's ``max_text_bytes``
+        (4096), but the parent relay handed the full sanitized report to a
+        single ``send_to_chat`` markdown body — the server rejects oversized
+        bodies, so a Web/API scheduled report over the limit was lost even
+        though the analysis succeeded. 2000 CJK chars ≈ 6000 UTF-8 bytes:
+        the relay must send multiple bodies, each within the declared
+        limit, preserving the full payload across chunks.
+        """
+        declared_limit = get_channel_profile("wecom_aibot").max_text_bytes
+        content = "涨" * 2000
+        self.assertGreater(len(content.encode("utf-8")), declared_limit)
+        client = MagicMock()
+        client.is_running = True
+        client.send_to_chat.return_value = True
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", content)],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ):
+            service._run_analysis_with_watchdog()
+
+        self.assertGreaterEqual(
+            client.send_to_chat.call_count,
+            2,
+            "content over the declared max_text_bytes must be relayed as "
+            "multiple markdown bodies, not one oversized body",
+        )
+        total = ""
+        for call in client.send_to_chat.call_args_list:
+            chat_id, text = call.args
+            self.assertEqual(chat_id, "chat-push-1")
+            self.assertLessEqual(
+                len(text.encode("utf-8")),
+                declared_limit,
+                "every relayed chunk must stay within the declared "
+                "max_text_bytes",
+            )
+            total += text
+        self.assertEqual(
+            total.count("涨"),
+            2000,
+            "chunked relay must not drop or duplicate report payload",
+        )
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+    def test_parent_relay_stops_on_failed_chunk_without_failing_schedule(self) -> None:
+        """块失败与既有约定一致（WecomAibotSender._send_chunked）：任一块
+        失败即停止剩余块、只记日志，不把成功完成的调度分析翻成失败。"""
+        content = "涨" * 3000  # 9000 UTF-8 bytes -> at least 3 chunks
+        client = MagicMock()
+        client.is_running = True
+        attempts = {"n": 0}
+
+        def fail_on_second(chatid, text, timeout_seconds=15.0):
+            attempts["n"] += 1
+            if attempts["n"] == 2:
+                return False
+            return True
+
+        client.send_to_chat.side_effect = fail_on_second
+        service, context = self._service_with_watchdog_result(
+            {
+                "success": True,
+                "error": None,
+                "pending_wecom_reports": [("chat-push-1", content)],
+            },
+            config=SimpleNamespace(wecom_aibot_enabled=True),
+        )
+        with patch(
+            "src.services.runtime_scheduler.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "src.services.runtime_scheduler._terminate_analysis_process_tree"
+        ), patch(
+            "bot.platforms.wecom_aibot.get_wecom_aibot_client",
+            return_value=client,
+        ), patch(
+            "src.services.runtime_scheduler.logger"
+        ) as relay_logger:
+            service._run_analysis_with_watchdog()
+
+        self.assertEqual(
+            client.send_to_chat.call_count,
+            2,
+            "chunked relay must stop at the first failed chunk and not "
+            "attempt the remaining ones",
+        )
+        self.assertTrue(
+            relay_logger.error.called,
+            "a midway chunk failure must be logged, not silently swallowed",
+        )
+        self.assertIsNone(service.status()["last_error"])
+        self.assertIsNotNone(service.status()["last_success_at"])
+
+
+if __name__ == "__main__":
+    unittest.main()

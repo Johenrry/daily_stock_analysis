@@ -1,5 +1,8 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ReactNode } from 'react';
+import { useUiLanguage, UiLanguageProvider } from '../../../contexts/UiLanguageContext';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../../utils/uiLanguage';
 import { NotificationTestPanel } from '../NotificationTestPanel';
 
 const testNotificationChannel = vi.hoisted(() => vi.fn());
@@ -46,6 +49,7 @@ describe('NotificationTestPanel', () => {
 
     expect(screen.getByRole('option', { name: 'ntfy' })).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'Gotify' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '钉钉' })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('渠道'), { target: { value: 'custom' } });
     fireEvent.click(screen.getByRole('button', { name: /发送测试/ }));
 
@@ -58,6 +62,90 @@ describe('NotificationTestPanel', () => {
     expect(await screen.findByText('测试成功')).toBeInTheDocument();
     expect(screen.getByText('HTTP 200')).toBeInTheDocument();
     expect(screen.getByText('https://example.com/hook?token=***')).toBeInTheDocument();
+  });
+
+  it('uses translated defaults when UI language changes and user has not edited fields', async () => {
+    localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const SwitchHarness = ({ children }: { children: ReactNode }) => {
+      const { setLanguage } = useUiLanguage();
+      return (
+        <div>
+          <button type="button" onClick={() => setLanguage('en')}>
+            switch-en
+          </button>
+          {children}
+        </div>
+      );
+    };
+
+    render(
+      <UiLanguageProvider>
+        <SwitchHarness>
+          <NotificationTestPanel
+            items={[{ key: 'CUSTOM_WEBHOOK_URLS', value: 'https://example.com/hook?token=secret' }]}
+            maskToken="******"
+          />
+        </SwitchHarness>
+      </UiLanguageProvider>
+    );
+
+    const titleInput = screen.getByLabelText('标题');
+    const contentInput = screen.getByLabelText('正文');
+
+    expect(titleInput).toHaveValue('DSA 通知测试');
+    expect(contentInput).toHaveValue('这是一条来自 DSA Web 设置页的通知测试消息。');
+
+    fireEvent.click(screen.getByRole('button', { name: 'switch-en' }));
+
+    await waitFor(() => {
+      expect(titleInput).toHaveValue('DSA notification test');
+      expect(contentInput).toHaveValue('This is a test notification from the DSA Web settings page.');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /发送测试|Send test/ }));
+    await waitFor(() => expect(testNotificationChannel).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'DSA notification test',
+      content: 'This is a test notification from the DSA Web settings page.',
+      timeoutSeconds: 20,
+    })));
+  });
+
+  it('preserves user-edited notification defaults when language switches', async () => {
+    localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'zh');
+
+    const SwitchHarness = ({ children }: { children: ReactNode }) => {
+      const { setLanguage } = useUiLanguage();
+      return (
+        <div>
+          <button type="button" onClick={() => setLanguage('en')}>
+            switch-en
+          </button>
+          {children}
+        </div>
+      );
+    };
+
+    render(
+      <UiLanguageProvider>
+        <SwitchHarness>
+          <NotificationTestPanel
+            items={[{ key: 'CUSTOM_WEBHOOK_URLS', value: 'https://example.com/hook?token=secret' }]}
+            maskToken="******"
+          />
+        </SwitchHarness>
+      </UiLanguageProvider>
+    );
+
+    const titleInput = screen.getByLabelText('标题');
+    const contentInput = screen.getByLabelText('正文');
+
+    fireEvent.change(titleInput, { target: { value: '自定义标题' } });
+    fireEvent.change(contentInput, { target: { value: '自定义正文' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'switch-en' }));
+    expect(titleInput).toHaveValue('自定义标题');
+    expect(contentInput).toHaveValue('自定义正文');
   });
 
   it('renders custom webhook partial failure attempts', async () => {
@@ -149,5 +237,189 @@ describe('NotificationTestPanel', () => {
     expect(timeoutEntries[0]).toBeInTheDocument();
     expect(screen.getByText('https://qyapi.example.com/cgi-bin/webhook/send?key=***')).toBeInTheDocument();
     expect(timeoutEntries[0]).toHaveClass('text-warning');
+  });
+
+  it('uses default 20s timeout when timeout input is cleared', async () => {
+    render(
+      <NotificationTestPanel
+        items={[{ key: 'WECHAT_WEBHOOK_URL', value: 'https://qyapi.example.com/cgi-bin/webhook/send?key=secret' }]}
+        maskToken="******"
+      />,
+    );
+
+    const timeoutInput = screen.getByRole('spinbutton');
+    fireEvent.change(timeoutInput, { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: /发送测试/ }));
+
+    await waitFor(() => expect(testNotificationChannel).toHaveBeenCalledWith(expect.objectContaining({
+      timeoutSeconds: 20,
+    })));
+
+    fireEvent.blur(timeoutInput);
+    expect(timeoutInput).toHaveValue(20);
+  });
+
+  it('clears prior results when switching channels after completion', async () => {
+    render(
+      <NotificationTestPanel
+        items={[{ key: 'WECHAT_WEBHOOK_URL', value: 'https://qyapi.example.com/cgi-bin/webhook/send?key=secret' }]}
+        maskToken="******"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /发送测试/ }));
+    expect(await screen.findByText('测试成功')).toBeInTheDocument();
+
+    const channelSelect = screen.getByLabelText('渠道');
+    expect(channelSelect).toBeEnabled();
+    fireEvent.change(channelSelect, { target: { value: 'telegram' } });
+    expect(screen.queryByText('测试成功')).not.toBeInTheDocument();
+  });
+
+  it('ignores stale in-flight response if channel changes programmatically while testing', async () => {
+    let resolvePending!: (value: unknown) => void;
+    testNotificationChannel.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolvePending = resolve;
+      }),
+    );
+
+    render(
+      <NotificationTestPanel
+        items={[{ key: 'WECHAT_WEBHOOK_URL', value: 'https://qyapi.example.com/cgi-bin/webhook/send?key=secret' }]}
+        maskToken="******"
+      />,
+    );
+
+    const channelSelect = screen.getByLabelText('渠道');
+    fireEvent.change(channelSelect, { target: { value: 'telegram' } });
+    fireEvent.click(screen.getByRole('button', { name: /发送测试/ }));
+    expect(testNotificationChannel).toHaveBeenCalledTimes(1);
+    expect(channelSelect).toBeDisabled();
+
+    fireEvent.change(channelSelect, { target: { value: 'email' } });
+    resolvePending({
+      success: true,
+      message: 'stale telegram ok',
+      errorCode: null,
+      stage: 'notification_send',
+      retryable: false,
+      latencyMs: 10,
+      attempts: [],
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText('stale telegram ok')).not.toBeInTheDocument();
+      expect(screen.queryByText('测试成功')).not.toBeInTheDocument();
+    });
+  });
+
+  it('ignores late response after unmount', async () => {
+    let resolvePending!: (value: unknown) => void;
+    testNotificationChannel.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolvePending = resolve;
+      }),
+    );
+
+    const { unmount } = render(
+      <NotificationTestPanel
+        items={[{ key: 'WECHAT_WEBHOOK_URL', value: 'https://qyapi.example.com/cgi-bin/webhook/send?key=secret' }]}
+        maskToken="******"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /发送测试/ }));
+    expect(testNotificationChannel).toHaveBeenCalledTimes(1);
+
+    unmount();
+    resolvePending({
+      success: true,
+      message: 'late ok',
+      errorCode: null,
+      stage: 'notification_send',
+      retryable: false,
+      latencyMs: 5,
+      attempts: [],
+    });
+
+    await Promise.resolve();
+  });
+
+  it('preserves fractional timeouts within bounds and clamps out-of-range values', async () => {
+    render(
+      <NotificationTestPanel
+        items={[{ key: 'WECHAT_WEBHOOK_URL', value: 'https://qyapi.example.com/cgi-bin/webhook/send?key=secret' }]}
+        maskToken="******"
+      />,
+    );
+
+    const timeoutInput = screen.getByRole('spinbutton');
+    fireEvent.change(timeoutInput, { target: { value: '1.4' } });
+    fireEvent.blur(timeoutInput);
+    expect(timeoutInput).toHaveValue(1.4);
+
+    fireEvent.click(screen.getByRole('button', { name: /发送测试/ }));
+    await waitFor(() => expect(testNotificationChannel).toHaveBeenCalledWith(expect.objectContaining({
+      timeoutSeconds: 1.4,
+    })));
+
+    fireEvent.change(timeoutInput, { target: { value: '0' } });
+    fireEvent.blur(timeoutInput);
+    expect(timeoutInput).toHaveValue(1);
+
+    fireEvent.change(timeoutInput, { target: { value: '150' } });
+    fireEvent.blur(timeoutInput);
+    expect(timeoutInput).toHaveValue(120);
+
+    fireEvent.change(timeoutInput, { target: { value: '   ' } });
+    fireEvent.blur(timeoutInput);
+    expect(timeoutInput).toHaveValue(20);
+  });
+
+  it('disables form controls while a notification test request is in flight', async () => {
+    let resolvePending!: (value: unknown) => void;
+    testNotificationChannel.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolvePending = resolve;
+      }),
+    );
+
+    render(
+      <NotificationTestPanel
+        items={[{ key: 'WECHAT_WEBHOOK_URL', value: 'https://qyapi.example.com/cgi-bin/webhook/send?key=secret' }]}
+        maskToken="******"
+      />,
+    );
+
+    const channelSelect = screen.getByLabelText('渠道');
+    const titleInput = screen.getByLabelText('标题');
+    const timeoutInput = screen.getByRole('spinbutton');
+    const bodyTextarea = screen.getByLabelText('正文');
+    const sendButton = screen.getByRole('button', { name: /发送测试/ });
+
+    fireEvent.click(sendButton);
+
+    expect(channelSelect).toBeDisabled();
+    expect(titleInput).toBeDisabled();
+    expect(timeoutInput).toBeDisabled();
+    expect(bodyTextarea).toBeDisabled();
+    expect(screen.getByRole('button', { name: /测试中/ })).toBeDisabled();
+
+    resolvePending({
+      success: true,
+      message: 'ok',
+      errorCode: null,
+      stage: 'notification_send',
+      retryable: false,
+      latencyMs: 8,
+      attempts: [],
+    });
+
+    expect(await screen.findByText('测试成功')).toBeInTheDocument();
+    expect(channelSelect).toBeEnabled();
+    expect(titleInput).toBeEnabled();
+    expect(timeoutInput).toBeEnabled();
+    expect(bodyTextarea).toBeEnabled();
   });
 });

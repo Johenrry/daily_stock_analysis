@@ -43,6 +43,20 @@ cp .env.example .env
 4. 推送分支：`git push origin feature/your-feature`
 5. 创建 Pull Request
 
+用 PR 标题描述合入后发生的变化，在正文写清谁受益、哪些入口受影响，以及如何验证。Web、桌面端或报告有展示变化时，附上对应页面或报告的截图。发布说明按合入 PR 的标题和标签自动汇总，维护者确认分类并归档，贡献者无需手写 `docs/CHANGELOG.md`。
+
+### AI 辅助与真人核验规范
+
+参考 Ghostty、LLVM、curl、Rust 等主流开源社区实践，本项目对 AI 辅助贡献坚持 **「欢迎辅助、真人负责、轻量不折腾」**：
+
+- **必须由真人读懂并把关**：允许使用 AI 辅助写代码或补测试，但提交者必须**逐行阅读并理解全部 `git diff`**、亲自核验关键路径，能够脱离 AI 独立解释改动并对代码正确性与后续维护负责。
+- **不给认真贡献者增加负担**：不强制撰写长篇 AI 披露报告，不要求在 commit 中加 AI trailer（也请勿添加 AI `Co-Authored-By`），不设机械化的 PR 正文格式阻断 CI；按 PR 模板勾选 AI 声明与真人核验项即可。
+- **以下情况维护者可直接关闭（不消耗深度评审带宽）**：
+  1. 未经真人审阅的纯 AI 自动 PR，或无人值守脚本/Agent 批量扫 Issue 连续提交的 PR；
+  2. 第三方商业服务推广、含 `utm_` 等引流链接，或未明确披露即向第三方外传用户数据的 PR；
+  3. 涉及外部券商结单/第三方格式解析等较大新功能，但缺乏真实脱敏样本或真实运行验证的 PR。
+- **先议后做**：新增外部数据源、搜索引擎、券商解析器、三方依赖或较大新功能，建议先开 Issue 对齐必要性与样本（避免白做功）；常规 Bug 修复、文档纠偏与小改进可直接提 PR。
+
 ### Commit 规范
 
 使用 [Conventional Commits](https://www.conventionalcommits.org/) 规范：
@@ -68,6 +82,7 @@ docs: 更新 README 部署说明
 ### 代码规范
 
 - Python 代码遵循 PEP 8
+- 运行日志（`logger.*` / `logging.*`）统一使用简洁英文；用户可见报告、推送通知与机器人回复保留多语言配置
 - 函数和类需要添加 docstring
 - 重要逻辑添加注释
 - 新功能需要更新相关文档
@@ -76,20 +91,27 @@ docs: 更新 README 部署说明
 
 提交 PR 后，CI 会自动运行以下检查：
 
+仅修改普通 `docs/**`、非治理类 Markdown 或 `LICENSE` 时，CI 保留轻量的变更检测、治理校验和门禁汇总，但跳过 3 个后端测试 shard、Docker、Web 与桌面打包。被离线测试直接读取的契约文档、静态 API 规格与 Markdown fixture 仍会触发后端测试。`AGENTS.md`、`.github/instructions/**`、`.agents/skills/**` 等治理资产仍会由 `ai-governance` 校验；配置、依赖、工作流等会影响运行的文本文件仍执行对应完整检查。
+
 | 检查项 | 说明 | 必须通过 |
 |--------|------|:--------:|
-| backend-gate | `scripts/ci_gate.sh`（py_compile + flake8 严重错误 + 本地核心脚本 + offline pytest） | ✅ |
+| backend-gate | `scripts/ci_gate.sh`（py_compile + flake8 严重错误 + 英文日志检查 + 离线 pytest（含代码识别和 YFinance 转换）） | ✅ |
 | docker-build | Docker 镜像构建与关键模块导入 smoke | ✅ |
-| web-gate | 前端变更时执行 `npm run lint` + `npm run build` | ✅（触发时） |
+| web-gate | 按路径执行前端 lint、构建、测试与 Playwright 截图，产物名为 `web-ui-evidence-<head SHA>` | ✅（触发时） |
+| pr-review | 暂停 PR 自动触发，仅保留维护者通过 `workflow_dispatch` 按 PR 编号手动运行；通过 GitHub API 读取 PR 元数据和 diff，不检出或执行 fork PR 代码 | ❌（辅助项） |
 | network-smoke | 定时/手动执行 `pytest -m network` + `scripts/test.sh quick`（非阻断） | ❌（观测项） |
+
+`./scripts/test.sh code` 和 `./scripts/test.sh yfinance` 仍可单独运行，与离线 CI 使用同一套 pytest 用例；请先安装 `.github/requirements-ci.txt` 中的测试依赖。
 
 **本地运行检查：**
 
 ```bash
 # backend gate（推荐）
-pip install -r requirements.txt
-pip install flake8 pytest
+python -m pip install -r .github/requirements-ci.txt
 ./scripts/ci_gate.sh
+
+# 单独检查运行时日志是否为英文
+python scripts/check_english_logs.py
 
 # 前端 gate（如修改了 apps/dsa-web）
 cd apps/dsa-web
@@ -98,15 +120,21 @@ npm run lint
 npm run build
 ```
 
-## 📋 优先贡献方向
+### 版本发布
 
-查看 [Roadmap](README.md#-roadmap) 了解当前需要的功能：
+发布工作流先将版本标签解析为完整提交 SHA，后端分片门禁、镜像和桌面构建使用同一个提交。公开镜像发布前，工作流检查当前运行的发布说明及 Windows、macOS 附件是否齐全且未过期。若发布附件过期，重新运行整个发布工作流以生成附件。
 
-- 🔔 新通知渠道（钉钉、飞书、Telegram）
-- 🤖 新 AI 模型支持（GPT-4、Claude）
-- 📊 新数据源接入
-- 🐛 Bug 修复和性能优化
-- 📖 文档完善和翻译
+## 📋 产品演进原则与优先贡献方向
+
+项目已具备完整核心主链路，后续坚持 **「做减法、重核心、做简单」** 原则：优先把核心功能做稳做深，克制新增边角料功能、重复模板、平行入口或低频开关。**开发较大新功能前，建议先开 Issue 对齐必要性（避免白做功）；常规 Bug 修复、体验优化和小改进可直接提 PR。**
+
+优先欢迎的贡献方向（按优先级排序，核心入口见 [README](../README.md)）：
+
+- 🐛 **核心链路 Bug 修复与稳定性提升**（数据抓取、分析准确率、容错超时、推送可靠）
+- ✨ **做减法与体验简化**（精简复杂配置、收敛重复代码与交互噪音、提升排障效率）
+- ⚡ **性能优化与测试补强**（覆盖真实风险路径的确定性测试）
+- 📖 **文档纠偏与精简**（保持与实际代码一致，不堆叠重复说明）
+- 🧩 **经 Issue 对齐的高价值核心能力**（明确解决高频刚需且不破坏现有简洁性）
 
 ## ❓ 问题解答
 

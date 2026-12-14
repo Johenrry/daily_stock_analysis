@@ -13,12 +13,10 @@ Covers:
 import unittest
 import sys
 import os
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
@@ -26,6 +24,7 @@ from src.agent.tools.registry import (
     ToolRegistry,
     ToolDefinition,
     ToolParameter,
+    ToolPolicy,
     _infer_parameters,
 )
 from src.agent.skills.base import Skill, SkillManager
@@ -132,6 +131,30 @@ class TestToolRegistry(unittest.TestCase):
         result = self.registry.execute("exec_test", stock_code="600519", days=10)
         self.assertEqual(result, {"code": "600519", "days": 10})
 
+    def test_resolve_does_not_accept_default_colon_namespaced_tool_name(self):
+        tool = _make_tool("exec_test")
+        self.registry.register(tool)
+
+        self.assertIsNone(self.registry.resolve("default_api:exec_test"))
+        with self.assertRaises(KeyError):
+            self.registry.execute("default_api:exec_test", stock_code="600519", days=10)
+
+    def test_resolve_does_not_accept_dotted_suffix_tool_name(self):
+        tool = _make_tool("exec_test")
+        self.registry.register(tool)
+
+        self.assertIsNone(self.registry.resolve("gemini_api.exec_test"))
+        with self.assertRaises(KeyError):
+            self.registry.execute("gemini_api.exec_test", stock_code="600519", days=10)
+
+    def test_resolve_does_not_accept_non_default_colon_namespace(self):
+        tool = _make_tool("exec_test")
+        self.registry.register(tool)
+
+        self.assertIsNone(self.registry.resolve("gemini_api:exec_test"))
+        with self.assertRaises(KeyError):
+            self.registry.execute("gemini_api:exec_test", stock_code="600519", days=10)
+
     def test_execute_default_param(self):
         tool = _make_tool("default_test")
         self.registry.register(tool)
@@ -200,6 +223,26 @@ class TestToolDefinitionSchemas(unittest.TestCase):
         reg.register(_make_tool("t1"))
         reg.register(_make_tool("t2"))
         self.assertEqual(len(reg.to_openai_tools()), 2)
+
+    def test_policy_does_not_change_openai_tool_shape(self):
+        plain = _make_tool("quote_tool")
+        with_policy = ToolDefinition(
+            name=plain.name,
+            description=plain.description,
+            parameters=plain.parameters,
+            handler=plain.handler,
+            category=plain.category,
+            policy=ToolPolicy.declared(
+                read_only=True,
+                side_effects=["network_read"],
+                permissions=["market_data:read"],
+            ),
+        )
+
+        self.assertEqual(with_policy.to_openai_tool(), plain.to_openai_tool())
+        encoded = json.dumps(with_policy.to_openai_tool())
+        self.assertNotIn("policy", encoded)
+        self.assertNotIn("permissions", encoded)
 
 
 # ============================================================
@@ -890,3 +933,135 @@ class TestSkillAgent(unittest.TestCase):
             agent = SkillAgent(skill_id="bundle_skill", tool_registry=MagicMock(), llm_adapter=MagicMock())
 
         self.assertEqual(agent.tool_names, ["analyze_trend"])
+
+    def test_skill_agent_empty_required_tools_uses_safe_readonly_defaults(self):
+        from src.agent.factory import get_tool_registry
+        from src.agent.skills.skill_agent import DEFAULT_SKILL_TOOL_NAMES, SkillAgent
+
+        registry = get_tool_registry()
+        empty_skill = Skill(
+            name="minimal_custom",
+            display_name="Minimal Custom",
+            description="desc",
+            instructions="evaluate stock",
+            required_tools=[],
+        )
+
+        with patch("src.agent.factory.get_skill_manager") as mock_get_skill_manager:
+            mock_get_skill_manager.return_value.get.return_value = empty_skill
+            agent_empty = SkillAgent(
+                skill_id="minimal_custom",
+                tool_registry=registry,
+                llm_adapter=MagicMock(),
+            )
+            mock_get_skill_manager.return_value.get.return_value = None
+            agent_missing = SkillAgent(
+                skill_id="missing_skill",
+                tool_registry=registry,
+                llm_adapter=MagicMock(),
+            )
+
+        self.assertIsNotNone(agent_empty.tool_names)
+        self.assertEqual(agent_empty.tool_names, list(DEFAULT_SKILL_TOOL_NAMES))
+        self.assertEqual(agent_missing.tool_names, list(DEFAULT_SKILL_TOOL_NAMES))
+
+        filtered = agent_empty._filtered_registry()
+        filtered_names = set(filtered.list_names())
+        self.assertEqual(filtered_names, set(DEFAULT_SKILL_TOOL_NAMES))
+        for tool_name in filtered_names:
+            tool_def = registry.get(tool_name)
+            self.assertIsNotNone(tool_def, f"Default skill tool '{tool_name}' missing in registry")
+            self.assertTrue(tool_def.policy.read_only, f"Default skill tool '{tool_name}' must be read-only")
+            self.assertFalse(tool_name.startswith("fxmacrodata_"))
+
+    def test_builtin_strategies_declare_all_mentioned_tools_and_valid_regimes(self):
+        import re
+
+        from src.agent.factory import get_tool_registry
+        from src.agent.skills.base import _BUILTIN_SKILLS_DIR, load_skills_from_directory
+
+        registry = get_tool_registry()
+        registered_tools = set(registry.list_names())
+        valid_regimes = {"trending_up", "trending_down", "sideways", "volatile", "sector_hot"}
+
+        skills = load_skills_from_directory(_BUILTIN_SKILLS_DIR)
+        self.assertGreaterEqual(len(skills), 20)
+
+        for skill in skills:
+            with self.subTest(skill=skill.name):
+                unknown_tools = [t for t in skill.required_tools if t not in registered_tools]
+                self.assertEqual(
+                    unknown_tools,
+                    [],
+                    f"Skill '{skill.name}' declares unregistered required_tools: {unknown_tools}",
+                )
+                mentioned_tools = sorted(
+                    t
+                    for t in registered_tools
+                    if re.search(rf"\b{re.escape(t)}\b", skill.instructions)
+                )
+                missing_tools = [t for t in mentioned_tools if t not in skill.required_tools]
+                self.assertEqual(
+                    missing_tools,
+                    [],
+                    f"Skill '{skill.name}' mentions tools in instructions missing from required_tools: {missing_tools}",
+                )
+                self.assertTrue(
+                    skill.market_regimes,
+                    f"Built-in skill '{skill.name}' should declare market_regimes",
+                )
+                invalid_regimes = [r for r in skill.market_regimes if r not in valid_regimes]
+                self.assertEqual(
+                    invalid_regimes,
+                    [],
+                    f"Skill '{skill.name}' has unsupported market_regimes: {invalid_regimes}",
+                )
+
+    def test_skill_router_selects_shrink_pullback_in_trending_up_not_trending_down(self):
+        from src.agent.protocols import AgentContext, AgentOpinion
+        from src.agent.skills.base import _BUILTIN_SKILLS_DIR, load_skills_from_directory
+        from src.agent.skills.router import SkillRouter
+
+        builtin_skills = load_skills_from_directory(_BUILTIN_SKILLS_DIR)
+        router = SkillRouter()
+
+        with (
+            patch.object(SkillRouter, "_get_routing_mode", return_value="auto"),
+            patch.object(SkillRouter, "_get_available_skills", return_value=builtin_skills),
+        ):
+            up_ctx = AgentContext(stock_code="600519")
+            up_ctx.add_opinion(
+                AgentOpinion(
+                    agent_name="technical",
+                    signal="buy",
+                    confidence=0.85,
+                    raw_data={"ma_alignment": "bullish", "trend_score": 80, "volume_status": "light"},
+                )
+            )
+            up_selected = router.select_skills(up_ctx)
+            self.assertIn("shrink_pullback", up_selected)
+
+            sideways_ctx = AgentContext(stock_code="600519")
+            sideways_ctx.add_opinion(
+                AgentOpinion(
+                    agent_name="technical",
+                    signal="hold",
+                    confidence=0.65,
+                    raw_data={"ma_alignment": "neutral", "trend_score": 50, "volume_status": "light"},
+                )
+            )
+            sideways_selected = router.select_skills(sideways_ctx)
+            self.assertIn("shrink_pullback", sideways_selected)
+
+            down_ctx = AgentContext(stock_code="600519")
+            down_ctx.add_opinion(
+                AgentOpinion(
+                    agent_name="technical",
+                    signal="sell",
+                    confidence=0.8,
+                    raw_data={"ma_alignment": "bearish", "trend_score": 20, "volume_status": "light"},
+                )
+            )
+            down_selected = router.select_skills(down_ctx)
+            self.assertNotIn("shrink_pullback", down_selected)
+            self.assertIn("bottom_volume", down_selected)

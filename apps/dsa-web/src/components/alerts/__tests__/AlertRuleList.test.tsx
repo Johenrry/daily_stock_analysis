@@ -2,7 +2,9 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import type React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AlertRuleList } from '../AlertRuleList';
+import { UiLanguageProvider } from '../../../contexts/UiLanguageContext';
 import type { AlertRuleItem } from '../../../types/alerts';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../../utils/uiLanguage';
 
 const rules: AlertRuleItem[] = [
   {
@@ -60,6 +62,7 @@ describe('AlertRuleList', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
   });
 
   function renderList(overrides: Partial<React.ComponentProps<typeof AlertRuleList>> = {}) {
@@ -79,6 +82,29 @@ describe('AlertRuleList', () => {
         onTest={onTest}
         {...overrides}
       />,
+    );
+  }
+
+  function renderEnglishList(overrides: Partial<React.ComponentProps<typeof AlertRuleList>> = {}) {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    render(
+      <UiLanguageProvider>
+        <AlertRuleList
+          rules={rules}
+          total={40}
+          page={1}
+          pageSize={20}
+          enabledFilter="all"
+          alertTypeFilter="all"
+          onEnabledFilterChange={onEnabledFilterChange}
+          onAlertTypeFilterChange={onAlertTypeFilterChange}
+          onPageChange={onPageChange}
+          onToggleEnabled={onToggleEnabled}
+          onDelete={onDelete}
+          onTest={onTest}
+          {...overrides}
+        />
+      </UiLanguageProvider>,
     );
   }
 
@@ -154,6 +180,75 @@ describe('AlertRuleList', () => {
     expect(screen.getByText('已触发止损')).toBeInTheDocument();
   });
 
+  it('renders portfolio drawdown alert labels in English UI mode', () => {
+    renderEnglishList({
+      rules: [
+        {
+          id: 8,
+          name: 'Drawdown rule',
+          targetScope: 'portfolio_account',
+          target: 'all',
+          alertType: 'portfolio_drawdown',
+          parameters: {},
+          severity: 'warning',
+          enabled: true,
+          source: 'api',
+          cooldownActive: false,
+        },
+      ],
+    });
+
+    expect(screen.getByText('Alert rules')).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'All statuses' })).toBeInTheDocument();
+    expect(screen.getAllByText('Portfolio drawdown').length).toBeGreaterThan(0);
+    expect(screen.getByText('Portfolio account')).toBeInTheDocument();
+    expect(screen.getAllByText('Enabled').length).toBeGreaterThan(0);
+    expect(screen.getByText('Warning')).toBeInTheDocument();
+    expect(screen.queryByText('组合回撤')).not.toBeInTheDocument();
+  });
+
+  it('renders market scope labels, filters, and parameters', () => {
+    renderList({
+      rules: [
+        {
+          id: 6,
+          name: 'A 股红黄灯',
+          targetScope: 'market',
+          target: 'cn',
+          alertType: 'market_light_status',
+          parameters: { statuses: ['red', 'yellow'] },
+          severity: 'critical',
+          enabled: true,
+          source: 'api',
+          cooldownActive: false,
+        },
+        {
+          id: 7,
+          name: '美股分数下降',
+          targetScope: 'market',
+          target: 'us',
+          alertType: 'market_light_score_drop',
+          parameters: { minDrop: 15 },
+          severity: 'warning',
+          enabled: true,
+          source: 'api',
+          cooldownActive: false,
+        },
+      ],
+    });
+
+    expect(screen.getByText('A 股')).toBeInTheDocument();
+    expect(screen.getByText('美股')).toBeInTheDocument();
+    expect(screen.getAllByText('大盘市场').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('大盘红绿灯状态').length).toBeGreaterThan(0);
+    expect(screen.getByText('红灯 / 黄灯')).toBeInTheDocument();
+    expect(screen.getByText('Score 下降 >= 15')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('规则类型'), { target: { value: 'market_light_score_drop' } });
+
+    expect(onAlertTypeFilterChange).toHaveBeenCalledWith('market_light_score_drop');
+  });
+
   it('runs test and toggles enabled state', () => {
     renderList();
 
@@ -186,5 +281,130 @@ describe('AlertRuleList', () => {
     renderList({ rules: [], total: 0 });
 
     expect(screen.getByText('暂无告警规则')).toBeInTheDocument();
+  });
+
+  it('supports independent busy states via busyRules map', () => {
+    renderList({ busyRules: { 1: 'test', 2: 'toggle' } });
+
+    expect(screen.getByRole('button', { name: '测试中' })).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getByRole('button', { name: '停用中' })).toHaveAttribute('aria-busy', 'true');
+    const remainingTestButtons = screen.getAllByRole('button', { name: '测试' });
+    expect(remainingTestButtons).toHaveLength(2);
+    expect(remainingTestButtons[0]).toBeDisabled();
+    expect(remainingTestButtons[1]).toBeEnabled();
+  });
+
+  it('closes delete confirmation dialog automatically when the pending rule leaves rules', async () => {
+    const { rerender } = render(
+      <AlertRuleList
+        rules={rules}
+        total={40}
+        page={1}
+        pageSize={20}
+        enabledFilter="all"
+        alertTypeFilter="all"
+        onEnabledFilterChange={onEnabledFilterChange}
+        onAlertTypeFilterChange={onAlertTypeFilterChange}
+        onPageChange={onPageChange}
+        onToggleEnabled={onToggleEnabled}
+        onDelete={onDelete}
+        onTest={onTest}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText('删除 茅台价格突破'));
+    expect(await screen.findByRole('heading', { name: '删除告警规则' })).toBeInTheDocument();
+
+    rerender(
+      <AlertRuleList
+        rules={rules.slice(1)}
+        total={39}
+        page={1}
+        pageSize={20}
+        enabledFilter="all"
+        alertTypeFilter="all"
+        onEnabledFilterChange={onEnabledFilterChange}
+        onAlertTypeFilterChange={onAlertTypeFilterChange}
+        onPageChange={onPageChange}
+        onToggleEnabled={onToggleEnabled}
+        onDelete={onDelete}
+        onTest={onTest}
+      />,
+    );
+
+    expect(screen.queryByRole('heading', { name: '删除告警规则' })).not.toBeInTheDocument();
+    expect(onDelete).not.toHaveBeenCalled();
+
+    rerender(
+      <AlertRuleList
+        rules={rules}
+        total={40}
+        page={1}
+        pageSize={20}
+        enabledFilter="all"
+        alertTypeFilter="all"
+        onEnabledFilterChange={onEnabledFilterChange}
+        onAlertTypeFilterChange={onAlertTypeFilterChange}
+        onPageChange={onPageChange}
+        onToggleEnabled={onToggleEnabled}
+        onDelete={onDelete}
+        onTest={onTest}
+      />,
+    );
+
+    expect(screen.queryByRole('heading', { name: '删除告警规则' })).not.toBeInTheDocument();
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it('closes delete confirmation dialog when the same rule ID is reused by a different rule', async () => {
+    const { rerender } = render(
+      <AlertRuleList
+        rules={rules}
+        total={40}
+        page={1}
+        pageSize={20}
+        enabledFilter="all"
+        alertTypeFilter="all"
+        onEnabledFilterChange={onEnabledFilterChange}
+        onAlertTypeFilterChange={onAlertTypeFilterChange}
+        onPageChange={onPageChange}
+        onToggleEnabled={onToggleEnabled}
+        onDelete={onDelete}
+        onTest={onTest}
+      />,
+    );
+
+    fireEvent.click(screen.getByLabelText('删除 茅台价格突破'));
+    expect(await screen.findByRole('heading', { name: '删除告警规则' })).toBeInTheDocument();
+
+    const reusedIdRules: AlertRuleItem[] = [
+      {
+        ...rules[0],
+        name: '新创建的替代规则',
+        target: 'AAPL',
+        createdAt: '2026-05-19T10:00:00',
+      },
+      ...rules.slice(1),
+    ];
+
+    rerender(
+      <AlertRuleList
+        rules={reusedIdRules}
+        total={40}
+        page={1}
+        pageSize={20}
+        enabledFilter="all"
+        alertTypeFilter="all"
+        onEnabledFilterChange={onEnabledFilterChange}
+        onAlertTypeFilterChange={onAlertTypeFilterChange}
+        onPageChange={onPageChange}
+        onToggleEnabled={onToggleEnabled}
+        onDelete={onDelete}
+        onTest={onTest}
+      />,
+    );
+
+    expect(screen.queryByRole('heading', { name: '删除告警规则' })).not.toBeInTheDocument();
+    expect(onDelete).not.toHaveBeenCalled();
   });
 });

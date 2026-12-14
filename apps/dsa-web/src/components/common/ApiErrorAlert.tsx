@@ -1,5 +1,6 @@
 import type React from 'react';
-import type { ParsedApiError } from '../../api/error';
+import { localizeParsedApiError, type ParsedApiError } from '../../api/error';
+import { useUiLanguage } from '../../contexts/UiLanguageContext';
 
 interface ApiErrorAlertProps {
   error: ParsedApiError;
@@ -15,10 +16,13 @@ export const ApiErrorAlert: React.FC<ApiErrorAlertProps> = ({
   className = '',
   actionLabel,
   onAction,
-  dismissLabel = '关闭',
+  dismissLabel,
   onDismiss,
 }) => {
-  const showDetails = error.rawMessage.trim() && error.rawMessage.trim() !== error.message.trim();
+  const { language, t } = useUiLanguage();
+  const localizedError = localizeParsedApiError(error, language);
+  const showDetails = localizedError.rawMessage.trim()
+    && localizedError.rawMessage.trim() !== localizedError.message.trim();
 
   return (
     <div
@@ -27,8 +31,8 @@ export const ApiErrorAlert: React.FC<ApiErrorAlertProps> = ({
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-sm font-semibold">{error.title}</p>
-          <p className="mt-1 text-xs opacity-90">{error.message}</p>
+          <p className="text-sm font-semibold">{localizedError.title}</p>
+          <p className="mt-1 whitespace-pre-line break-words text-xs opacity-90">{localizedError.message}</p>
         </div>
         {onDismiss ? (
           <button
@@ -36,15 +40,15 @@ export const ApiErrorAlert: React.FC<ApiErrorAlertProps> = ({
             className="shrink-0 rounded-md border border-[hsl(var(--color-danger-alert-border)/0.3)] bg-[hsl(var(--color-danger-alert-bg)/0.1)] px-2 py-1 text-[11px] text-[hsl(var(--color-danger-alert-text))] transition hover:bg-[hsl(var(--color-danger-alert-bg)/0.15)]"
             onClick={onDismiss}
           >
-            {dismissLabel}
+            {dismissLabel ?? t('common.close')}
           </button>
         ) : null}
       </div>
       {showDetails ? (
         <details className="mt-3 rounded-lg border border-subtle bg-surface-2 px-3 py-2">
-          <summary className="cursor-pointer text-xs text-[hsl(var(--color-danger-alert-text))] opacity-90">查看详情</summary>
+          <summary className="cursor-pointer text-xs text-[hsl(var(--color-danger-alert-text))] opacity-90">{t('common.details')}</summary>
           <pre className="mt-2 whitespace-pre-wrap break-words text-[11px] leading-5 text-[hsl(var(--color-danger-alert-text))] opacity-85">
-            {error.rawMessage}
+            {localizedError.rawMessage}
           </pre>
         </details>
       ) : null}

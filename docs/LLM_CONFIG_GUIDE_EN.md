@@ -1,301 +1,215 @@
 # LLM Configuration Guide
 
-Welcome! Whether you are a beginner newly exposed to AI or a veteran skilled with various APIs, this guide will help you set up Large Language Models (LLMs) quickly.
+`daily_stock_analysis` runs on a built-in **native HTTPX + SSE transport engine** with **zero** `litellm`, `openai`, or `orjson` SDK dependencies. It natively supports official APIs, arbitrary third-party relays (One-API / New-API / aggregators), cloud providers (Azure OpenAI / Foundry, Cohere, Google Vertex AI), and local servers (Ollama / vLLM / LM Studio / Hermes).
 
-This project exposes a unified AI model access flow that supports official APIs, OpenAI-compatible platforms, and local models. Under the hood it is powered by [LiteLLM](https://docs.litellm.ai/), but most users only need to think in terms of picking a provider, adding an API key, and optionally choosing a primary model or channels. To cater to different experience levels, we provide a three-tier configuration hierarchy. Choose the method that fits you best.
-
-If you are choosing a concrete provider, setting up GitHub Actions Secrets / Variables, troubleshooting a `details.reason` error, or rolling back an LLM configuration, start with the [Provider Configuration Guide](./llm-providers.md). It is the maintained reference for provider presets, Actions variable mapping, runtime capability-check boundaries, and common error handling.
+> **Backward compatibility**: Existing `.env` files (`LITELLM_MODEL`, `LITELLM_FALLBACK_MODELS`, `AGENT_LITELLM_MODEL`, `LITELLM_CONFIG` YAML, `LLM_CHANNELS`, and legacy provider keys) continue to work automatically without migration. See [Provider Configuration Guide](./llm-providers.md) for provider presets and diagnostics, and [Native HTTPX Transport](./llm-native-transport.md) for wire-level protocol details.
 
 ---
 
-## Quick Navigation: Which section should you read?
+## 1. 3-Line Quick Start (Recommended)
 
-1. **[Beginners]** "I just want to get the system running ASAP, keep it as simple as possible!" -> [Go to Method 1: Simple Model Config](#method-1-simple-model-config-for-beginners)
-2. **[Advanced Users]** "I have several Keys, want to configure fallback models, and define custom Base URLs." -> [Go to Method 2: Channels Mode Config](#method-2-channels-mode-config-advancedmulti-model)
-3. **[Veterans]** "I want complex load balancing, request routing, and enterprise-level high availability!" -> [Go to Method 3: Advanced YAML Config](#method-3-advanced-yaml-config-expert-setup)
-4. **[Local Models]** "I want to use Ollama local models!" -> [Go to Example 4: Using Ollama Local Models](#example-4-using-ollama-local-models)
-5. **[Vision Models]** "I want to extract stock codes from images!" -> [Go to Vision Model Config](#advanced-feature-vision-model-config)
+### Any Third-Party Relay / One-API / New-API / Proxy
+
+Paste your relay URL, API key, and raw model ID directly (no `openai/` prefix needed):
+
+```env
+OPENAI_BASE_URL=https://your-relay.example.com/v1
+OPENAI_API_KEY=sk-your-key
+OPENAI_MODEL=claude-sonnet-4-6   # or gpt-4o-mini, Qwen/Qwen3-235B, anthropic/claude-sonnet-4-6
+```
+
+### Single Official Provider (1 Line)
+
+```env
+DEEPSEEK_API_KEY=sk-xxx          # defaults to deepseek/deepseek-flash
+# Or pick one:
+# GEMINI_API_KEY=AIza...
+# ANTHROPIC_API_KEY=sk-ant-...
+# OPENAI_API_KEY=sk-...
+# MODELFLARE_KEY=sk-...          # defaults to https://modelflare.dev/v1 + openai/gpt-6.1-sol
+# ANSPIRE_API_KEYS=sk-...        # shared search + fallback LLM key
+```
+
+### Web Settings UI
+
+Open **Settings → AI Model**, choose a preset under **Quick Add Channel**, enter your Base URL (for relays/local servers), API key, and models (OpenAI-compatible providers support one-click **Discover Models**), then click **Test Connection**.
 
 ---
 
-## Method 1: Simple Model Config (For Beginners)
+## 2. Multi-Channel Mode (`LLM_CHANNELS`, Recommended for Multiple Models)
 
-**Goal:** Just paste your API Key and the model name to start using it immediately. No need to mess with complex concepts.
-
-If you only plan to use one single model, this is the fastest way. Open the `.env` file in the project's root directory (if it doesn't exist, copy `.env.example` and rename it to `.env`).
-
-### Anspire Open Example:
-
-> 💡 **[Anspire Open](https://open.anspire.cn/?share_code=QFBC0FYC)**: supports Chinese-optimized search and OpenAI-compatible model access using a shared key.
-> - The following values are configuration examples only; model availability depends on your account and Anspire console.
-> - Documentation examples do not replace connectivity validation; please validate with the Web "Test connection" flow before relying on production traffic.
+Configure multiple providers, key rotation, and automatic fallbacks:
 
 ```env
-# Anspire Open API keys (multiple keys supported, separated by commas)
-# Get your key at: https://open.anspire.cn/?share_code=QFBC0FYC
-# When no higher-priority OpenAI-compatible source is set, this key is reused for Anspire search + LLM path (example fallback behavior only).
-# Example model: Doubao-Seed-2.0-lite; example gateway: https://open-gateway.anspire.cn/v6
-ANSPIRE_API_KEYS=sk-xxxxxxxxxxxxxxxx
-# Optional: switch example model or gateway according to your Anspire account and official docs.
-# ANSPIRE_LLM_MODEL=Doubao-Seed-2.0-pro
-# ANSPIRE_LLM_BASE_URL=https://open-gateway.anspire.ai/v6
-```
+LLM_CHANNELS=deepseek,custom
 
-### Example 1: Using a Third-party OpenAI-Compatible Platform (Highly Recommended)
-
-Most third-party relay platforms and local API providers support the OpenAI interface format. As long as the platform provides an API Key and a Base URL, you can configure it easily using the following pattern:
-
-```env
-# Fill in the API Key provided by your platform
-OPENAI_API_KEY=sk-xxxxxxxxxxxxxxxx
-# Fill in the platform's API Base URL (Very Important: Usually must end with /v1)
-OPENAI_BASE_URL=https://api.siliconflow.cn/v1
-# Fill in the specific model name (Very Important: You must add the "openai/" prefix so the system recognizes it)
-LITELLM_MODEL=openai/deepseek-ai/DeepSeek-V3 
-```
-
-### Example 2: Using the Official DeepSeek API
-```env
-# Fill in the API Key requested from the official DeepSeek platform
-DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxx
-```
-*Compatibility note: with only this line, the system still defaults to `deepseek/deepseek-chat` and logs a migration warning.*
-`deepseek-chat` / `deepseek-reasoner` still work for compatibility with old configs, but DeepSeek marks them deprecated after 2026/07/24. New configs should migrate through the Web quick channel or explicitly set `LITELLM_MODEL=deepseek/deepseek-v4-flash` for `deepseek-v4-flash` / `deepseek-v4-pro`.
-
-### Example 3: Using the Free Gemini API
-```env
-# Fill in your Google Gemini Key
-GEMINI_API_KEY=AIzac...
-```
-
-### Example 4: Using Ollama Local Models
-```env
-# Ollama requires no API Key; works after running ollama serve locally
-OLLAMA_API_BASE=http://localhost:11434
-LITELLM_MODEL=ollama/qwen3:8b
-```
-
-> **Important**: Ollama must be configured with `OLLAMA_API_BASE`. **Do not** use `OPENAI_BASE_URL`, or the system will concatenate URLs incorrectly (e.g. 404, `api/generate/api/show`). For remote Ollama, set `OLLAMA_API_BASE` to the actual address (e.g. `http://192.168.1.100:11434`). Current dependency constraint is `litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0` (matches requirements.txt).
-
-> **Congratulations! If you're a beginner, you can stop reading here and run the program!**
-> Want to test the connection? Open your terminal in the root directory and run: `python scripts/check_env.py --llm`
-
----
-
-## Method 2: Channels Mode Config (Advanced/Multi-model)
-
-**Goal:** I have Keys from multiple different platforms and want to use them together. If my primary model fails or the network drops, I want it to automatically switch to fallback models.
-
-**Configure via Web UI directly:** After starting the application, you can do this visually under **System Settings -> AI Model -> AI Model Access** in the Web UI.
-
-> **New editor behavior**: For DeepSeek, DashScope, and other OpenAI-compatible providers that expose `/v1/models`, the settings page can now fetch models directly from `{base_url}/models` and let you select multiple entries visually. The underlying storage format is still the existing comma-separated `LLM_{CHANNEL}_MODELS=model1,model2` value. If a provider does not support `/models`, authentication fails, or the endpoint is temporarily unavailable, you can still type the model list manually and save normally.
-
-### First-run Setup Status
-
-The backend exposes a read-only status endpoint at `GET /api/v1/system/config/setup/status`. It reports whether the minimum first-run pieces are present: primary LLM, Agent model inheritance/configuration, stock list, optional notification channel, and local storage. The endpoint only reads the saved `.env` plus the current process environment; it does not reload runtime config, write `.env`, test a real model, or create a database file. Frontend onboarding and later smoke-run flows can build on this endpoint incrementally.
-
-### Web channel editor: compatibility, migration, and rollback rules
-
-- The preset provider / Base URL / sample models are **form defaults only**. What gets persisted is still exactly what you submit in `LLM_{CHANNEL}_PROTOCOL`, `LLM_{CHANNEL}_BASE_URL`, `LLM_{CHANNEL}_MODELS`, and `LLM_{CHANNEL}_API_KEY(S)`; the editor does not silently rewrite them to a different provider name or URL.
-- "Discover models" only calls `{base_url}/models` for `OpenAI Compatible` / `DeepSeek` channels, and the default "Test connection" action sends one minimal chat completion request against the first model in the list and shows the backend-normalized `resolved_model` in the result. If the response includes `details.reason=model_access_denied` (for example, the observed Issue #1208 SiliconFlow / OpenAI Compatible sample returned `Model disabled` through LiteLLM), treat it as a best-effort model availability diagnostic based on provider wording: first confirm that the tested model is enabled for the current account/key, then adjust the model order or remove unavailable models before retrying. Provider messages not covered by this conservative rule, or provider messages with different semantics, continue to use the fallback diagnostic path. Optional runtime capability checks must be explicitly selected by the user and send additional JSON / tools / stream / vision smoke requests; the result only represents a best-effort check for the current account, model, and endpoint at that moment. The returned `stage / error_code / details / latency_ms / capability_results` fields are for structured diagnostics only, are **never persisted** back into `.env`, and do not block saving.
-- If the response includes `details.reason=provider_blocked`, the provider or relay gateway explicitly blocked this request. This is distinct from local network / TLS failures and `model_access_denied`; first check account risk controls, region or request-source restrictions, model entitlement, relay gateway policy, and content-safety policy.
-- Runtime capability checks send real LLM requests and may incur token / image-input cost, RPM/TPM rate limiting, insufficient balance errors, or timeouts. A failed check may come from account permissions, model entitlement, endpoint region, balance, provider compatibility layers, or LiteLLM translation behavior; it does not prove that the provider globally lacks that capability. P3 does not include online smoke coverage for every real provider. Its compatibility basis is the repository dependency constraint `litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0`, LiteLLM `completion()` / OpenAI I/O format / streaming / exception mapping, and the OpenAI Chat Completions shapes for JSON mode, tool calling, streaming, and vision input.
-- External references: LiteLLM Python SDK / OpenAI I/O format / streaming / exception mapping: <https://docs.litellm.ai/>; LiteLLM OpenAI-compatible routing: <https://docs.litellm.ai/docs/providers/openai_compatible>; OpenAI Chat Completions: <https://platform.openai.com/docs/api-reference/chat/create>; JSON mode: <https://platform.openai.com/docs/guides/structured-outputs?api-mode=chat>; tool calling: <https://platform.openai.com/docs/guides/function-calling?api-mode=chat>; streaming: <https://platform.openai.com/docs/guides/streaming-responses?api-mode=chat>; vision input: <https://platform.openai.com/docs/guides/images-vision?api-mode=chat>.
-- Saving channels only updates the keys submitted in that save operation; there is no whole-config silent migration when you switch channel settings. The one deliberate cleanup is runtime model references: if `LITELLM_MODEL`, `AGENT_LITELLM_MODEL`, `VISION_MODEL`, or `LITELLM_FALLBACK_MODELS` point to models that no longer exist in the currently enabled channels, the editor clears/removes those stale references before saving so runtime calls do not keep targeting invalid models. Even when enabled channels expose no selectable models, stale managed-provider values without a matching legacy key are cleaned. `cohere/*`, `google/*`, and `xai/*` are kept as explicit direct-env compatibility examples for legacy retention behavior only, and are not a runtime availability guarantee.
-- Backend consistency basis: runtime validation in `SystemConfigService._validate_llm_runtime_selection` (`src/services/system_config_service.py`) relies on `_uses_direct_env_provider` (`src/config.py`). Only `gemini`, `vertex_ai`, `anthropic`, `openai`, and `deepseek` are treated as managed key-backed providers; `cohere`, `google`, and `xai` are not in that allowlist, so they remain valid direct provider runtime entries.
-- Rollback stays minimal: restore the previous channel model list and re-select the runtime models, or restore the previous `LLM_*`, `LITELLM_MODEL`, `AGENT_LITELLM_MODEL`, `VISION_MODEL`, and `LLM_TEMPERATURE` values from your desktop export / manual `.env` backup. No extra migration script is required.
-- The current dependency constraint for this flow in the repository is `litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0` (see `requirements.txt`). Regression coverage for it lives in `tests/test_system_config_service.py`, `tests/test_system_config_api.py`, and `apps/dsa-web/src/components/settings/__tests__/LLMChannelEditor.test.tsx`.
-
-> **External provider model examples notice**: `cohere/*`, `google/*`, and `xai/*` provider-prefixed values are included here only to describe current runtime retention behavior and are **not** a global availability guarantee. Specific model names in docs or tests are configuration-retention examples, not production recommendations. Check the provider's official model/API docs and validate against the repository dependency constraint `litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0` before production use.
-
-### Rollback & compatibility evidence
-
-- Scope and cleanup behavior under `litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0`: only runtime references (`LITELLM_MODEL`, `AGENT_LITELLM_MODEL`, `VISION_MODEL`, `LITELLM_FALLBACK_MODELS`) are sanitized during save; non-channel direct providers such as `cohere/*`, `google/*`, and `xai/*` are preserved.
-- Rollback path: export desktop config, then restore the backup through `POST /api/v1/system/config/import`; or manually restore historical `.env` entries (`LITELLM_*`, `AGENT_LITELLM_MODEL`, `VISION_MODEL`, `LLM_TEMPERATURE`) and restart.
-- Rollback evidence: `tests/test_system_config_service.py::test_import_desktop_env_restores_runtime_models_after_cleanup` covers restore from exported desktop backup after runtime cleanup.
-- Direct-provider evidence: `tests/test_system_config_service.py::SystemConfigServiceTestCase::test_validate_accepts_minimax_model_as_direct_env_provider`, `test_validate_accepts_cohere_model_as_direct_env_provider`, `test_validate_accepts_google_model_as_direct_env_provider`, and `test_validate_accepts_xai_model_as_direct_env_provider` cover the preserved direct-provider behavior.
-- Frontend regression commands: `cd apps/dsa-web && npm run lint && npm run build && npm run test -- src/components/settings/__tests__/LLMChannelEditor.test.tsx`.
-- Recommended rollback sequence (including UI reload): export desktop backup, restore via `POST /api/v1/system/config/import`, then call `GET /api/v1/system/config` to refresh the settings page and verify `LITELLM_MODEL` / `AGENT_LITELLM_MODEL` / `VISION_MODEL` / `LLM_TEMPERATURE` before continuing.
-
-### Official references for provider presets / Base URLs / model naming
-
-- OpenAI-compatible routing in LiteLLM: <https://docs.litellm.ai/docs/providers/openai_compatible>
-- OpenAI official API docs: <https://platform.openai.com/docs/api-reference/chat>
-- DeepSeek official API docs: <https://api-docs.deepseek.com/>
-- Anspire Open: <https://open.anspire.cn/?share_code=QFBC0FYC>
-- DashScope OpenAI-compatible mode: <https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope>
-- Moonshot / Kimi official compatibility docs: <https://platform.moonshot.ai/docs/guide/compatibility>
-- Anthropic official Messages API: <https://docs.anthropic.com/en/api/messages>
-- Gemini official OpenAI compatibility docs: <https://ai.google.dev/gemini-api/docs/openai>
-- Cohere official: <https://docs.cohere.com/>
-- Cohere API reference: <https://docs.cohere.com/reference/>
-- Cohere LiteLLM provider page: <https://docs.litellm.ai/docs/providers/cohere>
-- Google Gemini API and model list: <https://ai.google.dev/gemini-api/docs/openai>, <https://ai.google.dev/gemini-api/docs/models>
-- Google LiteLLM provider page: <https://docs.litellm.ai/docs/providers/gemini>
-- xAI official: <https://docs.x.ai/docs>
-- xAI LiteLLM provider page: <https://docs.litellm.ai/docs/providers/xai>
-- Ollama API docs: <https://github.com/ollama/ollama/blob/main/docs/api.md>
-
-If you prefer modifying files, configuring this in the `.env` file is also very smooth. It allows you to manage multiple platforms simultaneously. The rules are:
-
-1. **Declare your channels first**: `LLM_CHANNELS=channel_name_1,channel_name_2`
-2. **Provide configurations for each channel** (Note the uppercase): `LLM_{CHANNEL_NAME}_XXX`
-
-### Example: Configuring DeepSeek and a Third-party Relay with Fallbacks
-```env
-# 1. Enable channel mode, declare two channels here: deepseek and aihubmix
-LLM_CHANNELS=deepseek,aihubmix
-
-# 2. Channel 1: Configure Official DeepSeek
+# Channel 1: Official DeepSeek
+LLM_DEEPSEEK_PROTOCOL=deepseek
 LLM_DEEPSEEK_BASE_URL=https://api.deepseek.com
-LLM_DEEPSEEK_API_KEY=sk-1111111111111
-LLM_DEEPSEEK_MODELS=deepseek-v4-flash,deepseek-v4-pro
+LLM_DEEPSEEK_API_KEY=sk-deepseek-xxx
+LLM_DEEPSEEK_MODELS=deepseek-flash,deepseek-v4-pro
 
-# 3. Channel 2: Configure a common relay/proxy API
-LLM_AIHUBMIX_BASE_URL=https://api.aihubmix.com/v1
-LLM_AIHUBMIX_API_KEY=sk-2222222222222
-LLM_AIHUBMIX_MODELS=gpt-5.5,claude-sonnet-4-6
+# Channel 2: Any OpenAI-compatible relay (comma-separated keys rotate evenly)
+LLM_CUSTOM_PROTOCOL=openai
+LLM_CUSTOM_BASE_URL=https://your-relay.example.com/v1
+LLM_CUSTOM_API_KEYS=sk-key-1,sk-key-2
+LLM_CUSTOM_MODELS=claude-sonnet-4-6,Qwen/Qwen3-235B
 
-# 4. [Key Step] Specify the primary model and fallback list
-# Set your primary model:
-LITELLM_MODEL=deepseek/deepseek-v4-flash
-# Optional: set an Agent-only primary model (empty = inherit the primary model)
+# Primary / optional Agent-only primary / fallback models
+LITELLM_MODEL=deepseek/deepseek-flash
 AGENT_LITELLM_MODEL=deepseek/deepseek-v4-pro
-# If the primary model crashes, try these fallbacks sequentially:
-LITELLM_FALLBACK_MODELS=openai/gpt-5.4-mini,anthropic/claude-sonnet-4-6
+LITELLM_FALLBACK_MODELS=openai/claude-sonnet-4-6
 ```
 
-### Example: Ollama Channel Mode (Local Models, No API Key)
-```env
-# 1. Enable channel mode, declare ollama channel
-LLM_CHANNELS=ollama
+- **OpenAI Responses API**: set `LLM_<CHANNEL>_API_SURFACE=responses` only for models requiring `/responses` (default is `chat_completions`). Keep Chat and Responses in separate channels with distinct aliases.
+- **Custom headers**: pass gateway/tenant headers via `LLM_<CHANNEL>_EXTRA_HEADERS={"X-Tenant":"demo"}`.
+- **Priority rule**: `YAML > LLM_CHANNELS > single-provider keys`. When `LLM_CHANNELS` is set, standalone keys such as `OPENAI_API_KEY` or `DEEPSEEK_API_KEY` are ignored.
 
-# 2. Configure Ollama address (default local port 11434)
-LLM_OLLAMA_BASE_URL=http://localhost:11434
-LLM_OLLAMA_MODELS=qwen3:8b,llama3.2
+### Native Cloud Providers (Azure / Cohere / Vertex AI) & Bedrock Gateway
 
-# 3. Specify primary model
-LITELLM_MODEL=ollama/qwen3:8b
-```
+- **Azure OpenAI / Azure AI Foundry** (zero extra deps; supports classic deployments, `/openai/v1`, Foundry `/models`, `api-key`, and Entra `AZURE_AD_TOKEN`):
 
-### MiniMax Model Naming in Channel Mode
+  ```env
+  AZURE_API_BASE=https://your-resource.openai.azure.com
+  AZURE_API_KEY=your-azure-key
+  AZURE_API_VERSION=2024-10-21
+  LITELLM_MODEL=azure/your-deployment-name
+  # For Azure AI Foundry models, use azure_ai/<model>
+  ```
 
-- If you access MiniMax through an OpenAI-compatible channel, enter the model as `minimax/<model-name>` in the channel model list, for example `minimax/MiniMax-M1`.
-- The Web settings page now keeps that value unchanged in Primary, Agent Primary, Fallback, and Vision selectors instead of rewriting it to `openai/minimax/<model-name>`.
+  **Automatic Entra tokens (optional):** Run `python -m pip install azure-identity` in DSA's Python environment, set `AZURE_USE_DEFAULT_CREDENTIAL=true`, and omit the API key and manual token. `azure/` uses `AZURE_API_BASE` (or `AZURE_OPENAI_ENDPOINT`); `azure_ai/` uses `AZURE_AI_API_BASE` first (then `AZURE_API_BASE`). Requests must match that exact origin on an official Azure HTTPS endpoint on port 443; redirects are not followed. For channels, use the `openai` protocol, explicitly prefix models with `azure/` or `azure_ai/`, and use a matching Base URL. Existing API keys, manual tokens, and supplied auth headers take precedence.
 
-### Ask-Stock Agent / LiteLLM compatibility notes
+  Use `az login` locally or an authorized managed identity on Azure. The identity needs model inference permission on the target resource. Classic and Foundry `/models` use `https://cognitiveservices.azure.com/.default`; `/openai/v1` (including Responses) uses `https://ai.azure.com/.default`. `--doctor` checks configuration offline; the channel test can verify token acquisition and inference. Stock Docker images, packaged desktop builds, and GitHub Actions workflows do not install `azure-identity` or configure Azure sign-in. Install the dependency and configure identity in a runtime you manage.
 
-- The ask-stock Agent follows the same three-tier runtime priority as the regular analyzer: `LITELLM_CONFIG` (LiteLLM YAML) > `LLM_CHANNELS` > legacy provider keys. Once an upper tier is valid and active, lower tiers are ignored for that request.
-- In YAML mode, the Agent reuses LiteLLM `model_list` / `model_name` routing semantics directly. In channel mode, it first reads `AGENT_LITELLM_MODEL`; when that is empty it inherits `LITELLM_MODEL`, then continues through `LITELLM_FALLBACK_MODELS`.
-- If you do not use YAML or Channels, leave `AGENT_LITELLM_MODEL` empty, and still rely on legacy provider env vars, the ask-stock Agent continues to inherit them: `GEMINI_API_KEY + GEMINI_MODEL` -> `gemini/<model>`, `OPENAI_API_KEY + OPENAI_MODEL` -> `openai/<model>`, and `ANTHROPIC_API_KEY + ANTHROPIC_MODEL` -> `anthropic/<model>`.
-- This fix only improves two things: preserving the backend's real failure reason and returning a more specific diagnostic when no usable Agent LLM is configured. It does **not** silently delete, clear, migrate, or rewrite your existing `GEMINI_*`, `OPENAI_*`, `ANTHROPIC_*`, or `LITELLM_*` settings.
-- If the current environment has no valid Agent model path at all, the ask-stock page still returns a failure and now surfaces the backend's real configuration diagnosis. As soon as you restore any valid model source, the flow recovers without running any migration step.
-- The recommended forward path is still to configure `LITELLM_MODEL` / `AGENT_LITELLM_MODEL` explicitly or move to `LLM_CHANNELS`; legacy provider keys remain a compatibility fallback for older `.env` files, local macOS development, and existing deployments.
+  **Fetch Models** uses automatic tokens for eligible keyless channels. First enter an Azure-prefixed model and use a Base URL that supports `/models`, such as `/openai/v1` for Azure OpenAI. If token acquisition fails, the router records a failure for that deployment. Both non-streaming and streaming calls can switch to another deployment of the same model alias if retry attempts and time remain. To return to manual authentication, set `AZURE_USE_DEFAULT_CREDENTIAL=false` and use your existing Azure API key or `AZURE_AD_TOKEN`.
 
-### Strict Temperature Model Compatibility Notes
+- **Cohere** (zero extra deps via Cohere's OpenAI-compatible endpoint):
 
-- Moonshot officially documents Kimi as an OpenAI-compatible API, with `https://api.moonshot.ai/v1` as the base URL: <https://platform.kimi.ai/docs/guide/kimi-k2-6-quickstart>
-- LiteLLM officially requires the `openai/` prefix for OpenAI-compatible model routing: <https://docs.litellm.ai/docs/providers/openai_compatible>
-- Moonshot's compatibility docs distinguish two fixed values: **thinking mode must use `1.0`, while non-thinking mode must use `0.6`**; other values are rejected by the API: <https://platform.moonshot.ai/docs/guide/compatibility#parameters-differences-in-request-body>
-- The OpenAI Chat Completions API treats `temperature` as optional. For GPT-5 / o-series style models that only accept the provider default temperature, this project omits `temperature` at request time instead of rewriting your saved `LLM_TEMPERATURE`: <https://platform.openai.com/docs/api-reference/chat/create>
-- The current runtime dependency constraint in this repository is `litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0` (see `requirements.txt`); this compatibility fix is regression-covered under that constraint across the main analyzer, market review, direct Agent LiteLLM calls, and the system-settings channel connectivity test path.
-- This repository therefore normalizes `kimi-k2.6` and `kimi-k2.6-*` right before dispatch based on the **actual request mode**: default / thinking requests use `temperature=1.0`; if your LiteLLM YAML route alias explicitly sets `litellm_params.extra_body.thinking.type: disabled` (or an equivalent non-thinking override), it automatically switches to `temperature=0.6`. Your saved `LLM_TEMPERATURE` value in `.env` or the Web settings is not rewritten.
-- If a compatible platform returns an explicit parameter error for a not-yet-profiled model, such as unsupported `temperature`, default-only `1.0`, or unsupported `top_p`, the runtime repairs the **current request** and retries once. The strategy is cached only in the current process after the retry succeeds; it is never written back to `.env`, and a service restart re-evaluates the configured rules normally.
-- For streaming responses that already produced partial content, the runtime does not switch parameters mid-output. It keeps the existing same-model non-stream retry / fallback-model path to avoid stitching inconsistent answers together.
-- `SystemConfigService` only updates keys that you actually submit when saving from the Web settings page or importing a desktop `.env`; switching to a strict-temperature model does not silently clear, migrate, or rewrite an existing `LLM_TEMPERATURE`. Temporary request-time parameter strategies are not persisted back into the config file.
-- Non-strict primary models, non-strict fallbacks, and any request after switching back to a regular model still use your configured temperature. Existing configs do not need migration; changing the model restores the original behavior automatically.
-- Repository-side compatibility coverage lives in `tests/test_llm_channel_config.py`, `tests/test_market_analyzer_generate_text.py`, `tests/test_agent_pipeline.py`, and `tests/test_system_config_service.py`.
-- Minimal rollback: revert only the LLM generation-parameter adaptation change set; no separate `LLM_TEMPERATURE` migration is required.
+  ```env
+  COHERE_API_KEY=your-cohere-key
+  LITELLM_MODEL=cohere/command-a-03-2025
+  ```
 
-> **Critical Warning**: If you enable `LLM_CHANNELS`, any standard `DEEPSEEK_API_KEY` or `OPENAI_API_KEY` declared independently will be **completely ignored**. **Use only one mode** to prevent configuration conflicts.
-> **Docker note**: If `LITELLM_MODEL`, `LLM_CHANNELS`, `LLM_DEEPSEEK_MODELS`, or related variables are explicitly passed through `docker compose environment:` or `docker run -e`, they will override the `.env` written by the Web settings page after a container restart. Update the deployment environment at the same time.
+- **Google Vertex AI** (supports Gemini and Claude on Vertex):
+  - **Express API Key (zero extra deps)**: set `VERTEXAI_API_KEY=...` and `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen`.
+  - **GCP ADC / Service Account**: install optional `pip install google-auth`, then set `GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json`, `VERTEXAI_PROJECT=your-project`, `VERTEXAI_LOCATION=us-central1` (or `global`), and `LITELLM_MODEL=vertex_ai/gemini-4-hydrogen` (or `vertex_ai/claude-sonnet-4-6`).
 
-### Compatibility evidence and rollback audit notes (for this recovery change)
+- **AWS Bedrock / SageMaker**: direct AWS IAM SigV4 is not built in. Connect via an OpenAI-compatible endpoint or relay using `LLM_CHANNELS=custom` (`LLM_CUSTOM_BASE_URL`, `LLM_CUSTOM_API_KEY`, `LLM_CUSTOM_MODELS`).
 
-- Compatibility is validated in two layers: first-party provider/API contract references (LiteLLM OpenAI-compatible routing, OpenAI Chat Completions, Moonshot/Kimi docs and model notes), and second the current runtime implementation in this repository under `litellm>=1.80.10,!=1.82.7,!=1.82.8,<2.0.0`.
-- This recovery path is runtime-only and intentionally local: exception classification + one in-request repair retry + in-process cache. It does not rewrite `.env`, migrate saved config keys, or alter legacy values; it only omits/adjusts request parameters (`temperature`, `top_p`, `presence_penalty`, `frequency_penalty`, `seed`) for the current call. Rolling back requires no migration; restore previous settings and model/provider selection.
-- Regression evidence for this path is in `tests/test_llm_param_recovery.py`, `tests/test_system_config_service.py`, `tests/test_llm_channel_config.py`, `tests/test_system_config_api.py`, `tests/test_market_analyzer_generate_text.py`, `tests/test_agent_pipeline.py`; desktop backup import restore is directly covered by `test_import_desktop_env_restores_runtime_models_after_cleanup`.
+### Local Models (Ollama / Hermes)
+
+- **Ollama (no API key required)**:
+
+  ```env
+  LLM_CHANNELS=ollama
+  LLM_OLLAMA_BASE_URL=http://127.0.0.1:11434
+  LLM_OLLAMA_MODELS=qwen3:8b,llama3.2
+  LITELLM_MODEL=ollama/qwen3:8b
+  ```
+
+  > Single-model shorthand: `OLLAMA_API_BASE=http://127.0.0.1:11434` + `LITELLM_MODEL=ollama/qwen3:8b`. Do not put Ollama's URL in `OPENAI_BASE_URL`.
+
+- **Hermes Local HTTP Generation** (reserved channel name; loopback `/v1` regular analysis/JSON only; no streaming, tools, or Vision):
+
+  ```env
+  LLM_CHANNELS=hermes
+  LLM_HERMES_PROTOCOL=openai
+  LLM_HERMES_BASE_URL=http://127.0.0.1:8642/v1
+  LLM_HERMES_API_KEY=sk-local-hermes
+  LLM_HERMES_MODELS=hermes-agent
+  LITELLM_MODEL=openai/hermes-agent
+  ```
 
 ---
 
-## Method 3: Advanced YAML Config (Expert Setup)
+## 3. Advanced YAML Routing (`LITELLM_CONFIG`) & GitHub Actions
 
-**Goal:** I want maximum control and origin-level routing rules for enterprise-grade high availability.
+For fine-grained multi-deployment routing, `os.environ/VAR` secret expansion, or per-model `extra_body`, configure a YAML file (highest priority):
 
-This layer maps directly to the underlying LiteLLM routing capabilities, including high concurrency, automatic retries, and TPM/RPM-based load balancing.
+```env
+LITELLM_CONFIG=./litellm_config.yaml
+LITELLM_MODEL=my-smart-model
+```
 
-1. Keep only one declaration line in your `.env`:
-   ```env
-   LITELLM_CONFIG=./litellm_config.yaml
-   ```
-2. Create a `litellm_config.yaml` in the project root directory (you can refer to `docs/examples/litellm_config.example.yaml`).
+Example `litellm_config.yaml` (see `docs/examples/litellm_config.example.yaml` for more):
 
-Example `litellm_config.yaml`:
 ```yaml
 model_list:
   - model_name: my-smart-model
     litellm_params:
-      model: deepseek/deepseek-v4-flash
+      model: deepseek/deepseek-flash
       api_base: https://api.deepseek.com
-      api_key: "os.environ/MY_CUSTOM_SECRET_KEY"  # Fetch from environment vars for security
-
-  # Ollama local model (no api_key needed)
+      api_key: "os.environ/DEEPSEEK_API_KEY"
   - model_name: ollama/qwen3:8b
     litellm_params:
       model: ollama/qwen3:8b
-      api_base: http://localhost:11434
+      api_base: http://127.0.0.1:11434
 ```
 
-> **Priority Rule**: YAML is king! If YAML is configured, both **Channels Mode** and **Simple Mode** are entirely ignored. Hierarchy: `YAML > Channels > Simple`.
-
-### GitHub Actions Notes
-
-The bundled `00-daily-analysis.yml` explicitly passes the common LLM runtime fields to the job environment:
-
-- Runtime selection: `LLM_CHANNELS`, `LITELLM_MODEL`, `LITELLM_FALLBACK_MODELS`, `AGENT_LITELLM_MODEL`, `VISION_MODEL`, `VISION_PROVIDER_PRIORITY`, `LLM_TEMPERATURE`
-- Multiple keys: `GEMINI_API_KEYS`, `ANTHROPIC_API_KEYS`, `OPENAI_API_KEYS`, `DEEPSEEK_API_KEYS` (the current workflow imports these from repository Secrets only, not from same-named Variables)
-- Common channel names: `primary`, `secondary`, `aihubmix`, `deepseek`, `dashscope`, `zhipu`, `moonshot`, `minimax`, `volcengine`, `siliconflow`, `openrouter`, `gemini`, `anthropic`, `openai`, `ollama`
-
-For example, if you set `LLM_CHANNELS=primary,deepseek` in GitHub Actions, also configure the corresponding `LLM_PRIMARY_*` and `LLM_DEEPSEEK_*` entries. The `LLM_<NAME>_API_KEY` / `LLM_<NAME>_API_KEYS` fields are also imported from repository Secrets only right now, so storing them in Variables will not work at runtime. If you use a custom channel name such as `my_proxy`, GitHub Actions must explicitly add matching `LLM_MY_PROXY_*` mappings in the workflow `env:` block. Local `.env` and Docker runs do not have this limitation.
+**GitHub Actions**: `.github/workflows/00-daily-analysis.yml` forwards all standard channel slots (including `custom`, `modelflare`, `deepseek`, `aihubmix`, `openai`, `anthropic`, `gemini`, `x6ai`, `openrouter`, `requesty`, `dashscope`, `zhipu`, `moonshot`, `minimax`, `volcengine`, `siliconflow`, `ollama`), native cloud env vars (`AZURE_*`, `COHERE_API_KEY`, `VERTEXAI_*`), and `LITELLM_CONFIG_YAML`. Store all `*_API_KEY` / `*_API_KEYS` values in **Repository Secrets**; non-sensitive fields can live in **Variables**.
 
 ---
 
-## Advanced Feature: Vision Model Config
+## 4. Vision Model Configuration
 
-Certain specific features in our system (like uploading a stock chart screenshot to extract the stock code) require models capable of computer vision. You need to assign a dedicated vision model in your `.env`.
+Used for extracting stock codes from uploaded screenshots (falls back to the primary model or `VISION_PROVIDER_PRIORITY` if unset):
 
 ```env
-# Specify your dedicated vision model name
-VISION_MODEL=openai/gpt-5.5
-# Make sure to provide its corresponding provider API KEY (e.g., OPENAI_API_KEY):
-# OPENAI_API_KEY=xxx
-```
-
-**Vision Fallback Mechanism:** To prevent unexpected failures, the system has a built-in fallback strategy. If the primary vision model fails, it will attempt to use alternative vision-capable provider keys in the following order:
-```env
-# Default fallback sequence:
+VISION_MODEL=openai/gpt-6.2-sol
 VISION_PROVIDER_PRIORITY=gemini,anthropic,openai
 ```
 
 ---
 
-## Troubleshooting
+## 5. Local CLI Generation Backends (Experimental / Opt-in)
 
-Afraid you got the config wrong? Type the following commands in your terminal to diagnose:
+Regular analysis and market review default to the built-in native HTTPX transport (`GENERATION_BACKEND=litellm`). You may explicitly opt into `codex_cli`, `claude_code_cli`, or `opencode_cli` (`OPENCODE_CLI_MODEL` is optional):
 
-- `python scripts/check_env.py --config`: Only verifies if the logic in your `.env` is structurally correct. (Provides instant results, no network calls, strictly checks for syntax omissions).
-- `python scripts/check_env.py --llm`: Sends a real greeting to the LLM to test the actual endpoint. This thoroughly verifies if your **network is working** and if your **account has sufficient balance**.
+```env
+GENERATION_BACKEND=litellm                  # optional: codex_cli | claude_code_cli | opencode_cli
+GENERATION_FALLBACK_BACKEND=litellm         # blank locally disables fallback; in Actions set equal to primary
+GENERATION_BACKEND_TIMEOUT_SECONDS=300
+GENERATION_BACKEND_MAX_OUTPUT_BYTES=1048576
+LOCAL_CLI_BACKEND_MAX_CONCURRENCY=1
+AGENT_BACKEND=auto                          # Ask-Stock Agent supports auto | litellm only (CLIs are generation-only)
+```
 
-### Common Pitfalls
+> Local CLI backends are not offline models, and Docker / GitHub-hosted runners do not include your local CLI login state. DSA enforces a minimal subprocess environment allowlist and strips provider credentials.
 
-| Weird Error You Got? | Likely Culprit | How to Fix It? |
-|----------------------|----------------|----------------|
-| **The UI says the primary model is not configured** | The system doesn't know which provider/model you want to use. | Add a clear instruction in `.env`: `LITELLM_MODEL=provider/your_model_name`. Example: `openai/gpt-5.5`. |
-| **I added multiple provider Keys, why is only one working?** | You mixed the **Simple Mode** and **Channels Mode**! | Choose one path. For simple setups, delete anything starting with `LLM_CHANNELS`. To use multi-model fallbacks, migrate all your Keys into the `LLM_CHANNELS` setup. |
-| **Returns 400, 401, or Invalid API Key** | The API Key is wrong, copied incompletely, account lacks credits, or you mistyped the model name (extremely common). | 1. Ensure there are no spaces at the start/end of your Key.<br> 2. Ensure your Base URL ends with `/v1`.<br> 3. Check if you forgot the `openai/` prefix on the model name! |
-| **Kimi K2.6 returns `invalid temperature` (it may say only `1.0` or `0.6` is allowed)** | The model requires different fixed temperatures for thinking vs non-thinking mode, while older config or call paths may still pass `0.7`. | After this fix, default / thinking `kimi-k2.6` requests automatically use `temperature=1.0`; if you explicitly disable thinking in a LiteLLM YAML route, the request automatically uses `0.6` instead. Prefer `openai/kimi-k2.6` with your Moonshot or relay OpenAI-compatible Base URL and API key. Non-Kimi fallbacks still keep your configured `LLM_TEMPERATURE`. |
-| **GPT-5 / o-series returns that `temperature` is unsupported or only the default is allowed** | These models only accept the provider default sampling parameters, while older call paths may still send `0.7`. | The request layer now omits `temperature` so the provider default is used. Your `.env` / Web `LLM_TEMPERATURE` is not rewritten, and regular models keep using it after you switch back. |
-| **Spins endlessly, eventually hits Timeout/ConnectionRefused** | You are using restricted APIs (like Google/OpenAI) in a blocked region without a proxy, or your cloud server lacks external internet access. | Highly recommend using **official regional APIs** (like DeepSeek) or **OpenAI-compatible relay platforms**. Third-party platforms bypass these network constraints. |
-| **Ollama returns 404, `Could not get model info`, or `api/generate/api/show`** | Using `OPENAI_BASE_URL` for Ollama makes the system concatenate URLs incorrectly | Use `OLLAMA_API_BASE=http://localhost:11434` or channel mode (`LLM_CHANNELS=ollama` + `LLM_OLLAMA_BASE_URL`) instead |
+---
 
-*Veteran's Tip: If you enable **Agent Mode (Deep-thinking & web-search)**, experience shows you should use a stronger model like `deepseek-v4-pro`. Trying to save money by using weak mini-models for agents will likely result in infinite loops or missed objectives.*
+## 6. Parameter Adaptation, Context Compression & Telemetry
+
+- **Automatic strict-temperature handling**: `LLM_TEMPERATURE` (default `0.7`) is never rewritten in `.env`; at request time DSA adapts `kimi-k2.6` (`1.0`/`0.6`), omits `temperature` for `GPT-5`/`GPT-6`/`o`-series and `Claude 5+` models (including YAML deployment-level default `temperature`, while preserving caller temperature when a mixed-provider alias fails over to a standard model), and repairs explicit upstream unsupported/deprecated parameter errors (e.g. `temperature`, `top_k`) once per request.
+- **Usage HMAC & Prompt Cache** (optional): `LLM_USAGE_HMAC_SECRET` (auto-generates `.llm_usage_hmac_secret` locally when unset), `LLM_PROMPT_CACHE_TELEMETRY_ENABLED=true`, `LLM_PROMPT_CACHE_HINTS_ENABLED=false`, `LLM_PROMPT_CACHE_DIAGNOSTICS_LEVEL=off`.
+
+### Ask-Stock Visible Context Compression
+
+By default, Ask-Stock injects the latest 20 visible messages. To reduce token usage on long sessions (compressing only visible `user`/`assistant` text turns without altering in-turn tool calls or thinking-block replay), enable:
+
+```env
+AGENT_CONTEXT_COMPRESSION_ENABLED=true
+AGENT_CONTEXT_COMPRESSION_PROFILE=balanced   # cost (6000/2) | balanced (12000/4) | long_context_raw_first (24000/6)
+# Leave blank to inherit the profile preset; set explicitly to override
+AGENT_CONTEXT_COMPRESSION_TRIGGER_TOKENS=
+AGENT_CONTEXT_PROTECTED_TURNS=
+```
+
+---
+
+## 7. Diagnostics & Troubleshooting
+
+```bash
+python main.py --doctor            # Offline check of config, native routes, storage, and notifications
+python scripts/check_env.py --llm  # Live minimal LLM request to verify connectivity and quota
+```
+
+| Symptom | Likely Cause | Fix |
+| --- | --- | --- |
+| Primary model not configured | Missing API key or empty `LLM_CHANNELS` model list | Verify API key and `LITELLM_MODEL` / `LLM_<CHANNEL>_MODELS`; do not mix single-key mode with `LLM_CHANNELS`. |
+| HTTP 404 or HTML body (`hint_code=missing_v1`) | Missing `/v1` in Base URL or extra `/chat/completions` | Set Base URL to the provider root (e.g. `https://your-relay.example.com/v1`). |
+| HTTP 403 blocked (`hint_code=waf_blocked`) | Blocked by Cloudflare / WAF, not an invalid key | Check egress proxy IP or contact your relay administrator. |
+| `hint_code=responses_unsupported` | Relay does not expose `/responses` | Switch channel `API Surface` back to `chat_completions`. |
+| `hint_code=gateway_required` | Direct `bedrock/` or `sagemaker/` prefix used | Connect via an OpenAI-compatible endpoint or relay using `LLM_CHANNELS=custom`. |
+| `hint_code=vertex_auth_dependency_missing` | Vertex AI GCP ADC used without `google-auth` | Run `pip install google-auth`, or switch to `VERTEXAI_API_KEY` (Vertex Express). |
+| Ollama returns 404 | Ollama URL placed in `OPENAI_BASE_URL` | Use `OLLAMA_API_BASE=http://127.0.0.1:11434` or `LLM_CHANNELS=ollama`. |

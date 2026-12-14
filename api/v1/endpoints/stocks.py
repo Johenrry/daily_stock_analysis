@@ -14,15 +14,20 @@
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile, Depends
+
+from api.deps import get_system_config_service
+from api.v1.errors import api_error
 
 from api.v1.schemas.stocks import (
     ExtractFromImageResponse,
     ExtractItem,
     KLineData,
     StockHistoryResponse,
+    StockProfileResponse,
     StockQuote,
 )
+from api.v1.schemas.history import WatchlistRequest, WatchlistResponse
 from api.v1.schemas.common import ErrorResponse
 from src.services.image_stock_extractor import (
     ALLOWED_MIME,
@@ -35,6 +40,14 @@ from src.services.import_parser import (
     parse_import_from_text,
 )
 from src.services.stock_service import StockService
+from src.services.stock_profile_service import InvalidStockProfileCode, StockProfileService
+from src.services.run_diagnostics import sanitize_diagnostic_text
+from src.services.system_config_service import ConfigConflictError, SystemConfigService
+from src.services.watchlist_service import (
+    edit_watchlist,
+    validate_watchlist_code,
+    watchlist_match_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +55,22 @@ router = APIRouter()
 
 # 须在 /{stock_code} 路由之前定义
 ALLOWED_MIME_STR = ", ".join(ALLOWED_MIME)
+
+
+def _validate_stock_code(code: str, *, allow_watchlist_aliases: bool = False) -> str:
+    """Validate a stock code, accepting supported aliases in the watchlist.
+
+    Delegates to the shared, HTTP-free :func:`validate_watchlist_code` so the
+    Web API and the bot ``/watchlist`` command accept and reject the exact
+    same codes (anti-drift).
+    """
+    try:
+        return validate_watchlist_code(code, allow_watchlist_aliases=allow_watchlist_aliases)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_stock_code", "message": str(exc)},
+        ) from exc
 
 
 @router.post(
@@ -94,7 +123,7 @@ def extract_from_image(
     except HTTPException:
         raise
     except Exception as e:
-        logger.warning(f"读取上传文件失败: {e}")
+        logger.warning(f"Failed to read uploaded file: {e}")
         raise HTTPException(
             status_code=400,
             detail={"error": "read_failed", "message": "读取上传文件失败"},
@@ -114,7 +143,7 @@ def extract_from_image(
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"error": "extract_failed", "message": str(e)})
     except Exception as e:
-        logger.error(f"图片提取失败: {e}", exc_info=True)
+        logger.error(f"Image extraction failed: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={"error": "internal_error", "message": "图片提取失败"},
@@ -240,6 +269,145 @@ async def parse_import(request: Request) -> ExtractFromImageResponse:
 
 
 @router.get(
+    "/watchlist",
+    response_model=WatchlistResponse,
+    responses={
+        200: {"description": "当前自选队列"},
+        409: {"description": "配置版本冲突", "model": ErrorResponse},
+        500: {"description": "服务器错误", "model": ErrorResponse},
+    },
+    summary="获取自选队列",
+    description="返回当前 STOCK_LIST 配置中的所有股票代码。",
+)
+def get_watchlist(
+    service: SystemConfigService = Depends(get_system_config_service),
+) -> WatchlistResponse:
+    try:
+        codes, _ = service.get_watchlist_snapshot()
+        return WatchlistResponse(stock_codes=codes, message=f"当前自选 {len(codes)} 只股票")
+    except ConfigConflictError as exc:
+        raise api_error(409, "config_conflict", str(exc)) from exc
+    except Exception as e:
+        logger.error(f"Failed to get watchlist: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "internal_error", "message": f"获取自选队列失败: {str(e)}"},
+        )
+
+
+@router.post(
+    "/watchlist/add",
+    response_model=WatchlistResponse,
+    responses={
+        200: {"description": "已加入自选"},
+        400: {"description": "参数错误", "model": ErrorResponse},
+        409: {"description": "配置版本冲突", "model": ErrorResponse},
+        500: {"description": "服务器错误", "model": ErrorResponse},
+    },
+    summary="加入自选队列",
+    description="将指定股票代码加入 STOCK_LIST。",
+)
+def add_to_watchlist(
+    request: WatchlistRequest,
+    service: SystemConfigService = Depends(get_system_config_service),
+) -> WatchlistResponse:
+    try:
+        code = _validate_stock_code(request.stock_code, allow_watchlist_aliases=True)
+        requested_key = watchlist_match_key(code)
+
+        def append_code(codes: list[str]) -> None:
+            if not any(watchlist_match_key(existing) == requested_key for existing in codes):
+                codes.append(code)
+
+        codes, _ = edit_watchlist(service, append_code)
+        return WatchlistResponse(stock_codes=codes, message=f"已加入 {code}")
+    except HTTPException:
+        raise
+    except ConfigConflictError as exc:
+        raise api_error(409, "config_conflict", str(exc)) from exc
+    except Exception as e:
+        logger.error(f"Failed to add to watchlist: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "internal_error", "message": f"加入自选失败: {str(e)}"},
+        )
+
+
+@router.post(
+    "/watchlist/remove",
+    response_model=WatchlistResponse,
+    responses={
+        200: {"description": "已从自选删除"},
+        400: {"description": "参数错误", "model": ErrorResponse},
+        409: {"description": "配置版本冲突", "model": ErrorResponse},
+        500: {"description": "服务器错误", "model": ErrorResponse},
+    },
+    summary="从自选队列删除",
+    description="从 STOCK_LIST 中移除指定股票代码。",
+)
+def remove_from_watchlist(
+    request: WatchlistRequest,
+    service: SystemConfigService = Depends(get_system_config_service),
+) -> WatchlistResponse:
+    try:
+        code = _validate_stock_code(request.stock_code, allow_watchlist_aliases=True)
+        requested_key = watchlist_match_key(code)
+
+        def remove_code(codes: list[str]) -> None:
+            for index, existing in enumerate(codes):
+                if watchlist_match_key(existing) == requested_key:
+                    codes.pop(index)
+                    break
+
+        codes, _ = edit_watchlist(service, remove_code)
+        return WatchlistResponse(stock_codes=codes, message=f"已移除 {code}")
+    except HTTPException:
+        raise
+    except ConfigConflictError as exc:
+        raise api_error(409, "config_conflict", str(exc)) from exc
+    except Exception as e:
+        logger.error(f"Failed to remove from watchlist: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "internal_error", "message": f"从自选删除失败: {str(e)}"},
+        )
+
+
+@router.get(
+    "/{stock_code}/profile",
+    response_model=StockProfileResponse,
+    responses={
+        400: {"description": "股票代码无效", "model": ErrorResponse},
+        500: {"description": "服务器错误", "model": ErrorResponse},
+    },
+    summary="获取个股研究聚合档案",
+    description="按独立质量状态聚合行情、历史、研究产物、资讯、持仓关系和监控规则。",
+)
+def get_stock_profile(
+    stock_code: str,
+    history_days: int = Query(60, ge=1, le=365, description="日线历史天数"),
+) -> StockProfileResponse:
+    """Return partial profile data without failing on one optional block."""
+    _validate_stock_code(stock_code)
+    try:
+        return StockProfileResponse(
+            **StockProfileService().get_profile(stock_code, history_days=history_days)
+        )
+    except InvalidStockProfileCode:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "invalid_stock_code", "message": "股票代码与交易所不匹配"},
+        )
+    except Exception as exc:
+        sanitized = sanitize_diagnostic_text(str(exc), max_length=300) or "internal profile error"
+        logger.error("Failed to get stock profile: %s", sanitized)
+        raise HTTPException(
+            status_code=500,
+            detail={"error": "internal_error", "message": "获取个股研究聚合档案失败"},
+        )
+
+
+@router.get(
     "/{stock_code}/quote",
     response_model=StockQuote,
     responses={
@@ -298,7 +466,7 @@ def get_stock_quote(stock_code: str) -> StockQuote:
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"获取实时行情失败: {e}", exc_info=True)
+        logger.error(f"Failed to get realtime quote: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={
@@ -366,7 +534,9 @@ def get_stock_history(
             stock_code=stock_code,
             stock_name=result.get("stock_name"),
             period=period,
-            data=data
+            data=data,
+            price_adjustment=result.get("price_adjustment"),
+            ohlc_synthesized=result.get("ohlc_synthesized"),
         )
     
     except ValueError as e:
@@ -379,7 +549,7 @@ def get_stock_history(
             }
         )
     except Exception as e:
-        logger.error(f"获取历史行情失败: {e}", exc_info=True)
+        logger.error(f"Failed to get historical data: {e}", exc_info=True)
         raise HTTPException(
             status_code=500,
             detail={

@@ -17,16 +17,153 @@
 """
 
 import logging
-from dataclasses import dataclass, field
-from typing import Dict, Any, List
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields, is_dataclass
+from datetime import date
+import math
+from typing import Any, Dict, List, Optional, Sequence
 from enum import Enum
 
 import pandas as pd
 import numpy as np
 
 from src.config import get_config
+from src.utils.rsi import wilder_rsi
+from src.schemas.decision_scale import signal_key_for_score
 
 logger = logging.getLogger(__name__)
+
+INSUFFICIENT_DATA_RISK_FACTOR = "数据不足，无法完成分析"
+_TREND_DEFAULT_NUMERIC_FIELDS = (
+    "current_price",
+    "ma5",
+    "ma10",
+    "ma20",
+    "ma60",
+    "trend_strength",
+    "signal_score",
+    "bias_ma5",
+    "bias_ma10",
+    "bias_ma20",
+    "volume_ratio_5d",
+    "macd_dif",
+    "macd_dea",
+    "macd_bar",
+    "rsi_6",
+    "rsi_12",
+    "rsi_24",
+)
+_TREND_NONEMPTY_TEXT_OR_COLLECTION_FIELDS = (
+    "ma_alignment",
+    "volume_trend",
+    "macd_signal",
+    "rsi_signal",
+    "signal_reasons",
+    "quant_factors",
+    "resistance_levels",
+    "support_levels",
+)
+_TREND_BOOL_FLAG_FIELDS = ("support_ma5", "support_ma10")
+_TREND_ALL_SCHEMA_FIELDS = frozenset(
+    {
+        "code",
+        "risk_factors",
+        "trend_status",
+        "volume_status",
+        "buy_signal",
+        "macd_status",
+        "rsi_status",
+        "candlestick_patterns",
+        *_TREND_DEFAULT_NUMERIC_FIELDS,
+        *_TREND_NONEMPTY_TEXT_OR_COLLECTION_FIELDS,
+        *_TREND_BOOL_FLAG_FIELDS,
+    }
+)
+
+
+def _is_finite_nonzero_number(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(num) and num != 0.0
+
+
+def _extract_trend_mapping(trend_result: Any) -> Optional[Mapping[str, Any]]:
+    if trend_result is None:
+        return None
+    if isinstance(trend_result, Mapping):
+        return trend_result
+    to_dict = getattr(trend_result, "to_dict", None)
+    if callable(to_dict):
+        try:
+            mapped = to_dict()
+            if isinstance(mapped, Mapping):
+                return mapped
+        except Exception:
+            return None
+    if is_dataclass(trend_result) and not isinstance(trend_result, type):
+        return {f.name: getattr(trend_result, f.name) for f in fields(trend_result)}
+    return None
+
+
+def is_trend_result_populated(trend_result: Any) -> bool:
+    """Return True only when *trend_result* contains computed technical metrics.
+
+    ``StockTrendAnalyzer.analyze()`` returns a non-None default all-zero
+    ``TrendAnalysisResult`` with ``INSUFFICIENT_DATA_RISK_FACTOR`` when fewer
+    than 20 bars are available. Treating that placeholder as ready data misleads
+    callers (single-agent prompt injection and AnalysisContextPack technical
+    availability).
+    """
+    data = _extract_trend_mapping(trend_result)
+    if not data:
+        return False
+
+    risk_factors = data.get("risk_factors")
+    has_insufficient_marker = isinstance(risk_factors, (list, tuple, set)) and (
+        INSUFFICIENT_DATA_RISK_FACTOR in risk_factors
+    )
+    has_core_price_or_ma = any(
+        _is_finite_nonzero_number(data.get(key))
+        for key in ("current_price", "ma5", "ma10", "ma20", "ma60")
+    )
+    if has_insufficient_marker and not has_core_price_or_ma:
+        return False
+
+    if any(_is_finite_nonzero_number(data.get(key)) for key in _TREND_DEFAULT_NUMERIC_FIELDS):
+        return True
+
+    for key in _TREND_NONEMPTY_TEXT_OR_COLLECTION_FIELDS:
+        val = data.get(key)
+        if isinstance(val, str):
+            if val.strip():
+                return True
+        elif val:
+            return True
+
+    if any(bool(data.get(key)) for key in _TREND_BOOL_FLAG_FIELDS):
+        return True
+
+    default_statuses = {
+        "trend_status": {None, "", TrendStatus.CONSOLIDATION, TrendStatus.CONSOLIDATION.value},
+        "volume_status": {None, "", VolumeStatus.NORMAL, VolumeStatus.NORMAL.value},
+        "buy_signal": {None, "", BuySignal.WAIT, BuySignal.WAIT.value},
+        "macd_status": {None, "", MACDStatus.BULLISH, MACDStatus.BULLISH.value},
+        "rsi_status": {None, "", RSIStatus.NEUTRAL, RSIStatus.NEUTRAL.value},
+    }
+    for key, defaults in default_statuses.items():
+        val = data.get(key)
+        if val not in defaults:
+            return True
+
+    for key, val in data.items():
+        if key not in _TREND_ALL_SCHEMA_FIELDS and val not in (None, "", False, 0, 0.0, [], {}):
+            return True
+
+    return False
 
 
 class TrendStatus(Enum):
@@ -103,7 +240,7 @@ class TrendAnalysisResult:
     
     # 量能分析
     volume_status: VolumeStatus = VolumeStatus.NORMAL
-    volume_ratio_5d: float = 0.0     # 当日成交量/5日均量
+    volume_ratio_5d: Optional[float] = 0.0  # 当日成交量/5日均量
     volume_trend: str = ""           # 量能趋势描述
     
     # 支撑压力
@@ -131,9 +268,11 @@ class TrendAnalysisResult:
     signal_score: int = 0            # 综合评分 0-100
     signal_reasons: List[str] = field(default_factory=list)
     risk_factors: List[str] = field(default_factory=list)
-    
+    quant_factors: Optional[Dict[str, Any]] = None
+    candlestick_patterns: List[Dict[str, str]] = field(default_factory=list)
+
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             'code': self.code,
             'trend_status': self.trend_status.value,
             'ma_alignment': self.ma_alignment,
@@ -166,6 +305,15 @@ class TrendAnalysisResult:
             'rsi_status': self.rsi_status.value,
             'rsi_signal': self.rsi_signal,
         }
+        if self.quant_factors is not None:
+            payload['quant_factors'] = self.quant_factors
+        if self.candlestick_patterns:
+            from src.services.candlestick_evidence import normalize_candlestick_patterns
+
+            normalized_cp = normalize_candlestick_patterns(self.candlestick_patterns)
+            if normalized_cp:
+                payload['candlestick_patterns'] = normalized_cp
+        return payload
 
 
 class StockTrendAnalyzer:
@@ -202,7 +350,15 @@ class StockTrendAnalyzer:
         """初始化分析器"""
         pass
     
-    def analyze(self, df: pd.DataFrame, code: str) -> TrendAnalysisResult:
+    def analyze(
+        self,
+        df: pd.DataFrame,
+        code: str,
+        *,
+        pattern_bars: Optional[pd.DataFrame] = None,
+        closed_through: Optional[date] = None,
+        expected_sessions: Optional[Sequence[date]] = None,
+    ) -> TrendAnalysisResult:
         """
         分析股票趋势
         
@@ -216,8 +372,8 @@ class StockTrendAnalyzer:
         result = TrendAnalysisResult(code=code)
         
         if df is None or df.empty or len(df) < 20:
-            logger.warning(f"{code} 数据不足，无法进行趋势分析")
-            result.risk_factors.append("数据不足，无法完成分析")
+            logger.warning(f"{code} insufficient data for trend analysis")
+            result.risk_factors.append(INSUFFICIENT_DATA_RISK_FACTOR)
             return result
         
         # 确保数据按日期排序
@@ -259,7 +415,72 @@ class StockTrendAnalyzer:
         # 7. 生成买入信号
         self._generate_signal(result)
 
+        # 8. 补充多因子量化指标（不改变既有 signal_score）
+        try:
+            from src.quant_factors import compute_quant_factors
+
+            qf = compute_quant_factors(df, code)
+            if qf.sufficient_data:
+                result.quant_factors = qf.to_dict()
+        except Exception as e:
+            logger.warning(f"{code} quant factor computation failed: {e}")
+
+        # 9. 补充近期已确认 K 线形态证据（严格独立于既有评分/信号）
+        try:
+            result.candlestick_patterns = self._detect_confirmed_patterns(
+                df,
+                pattern_bars=pattern_bars,
+                closed_through=closed_through,
+                expected_sessions=expected_sessions,
+            )
+        except Exception as e:
+            logger.warning(f"{code} candlestick pattern detection failed: {e}")
+            result.candlestick_patterns = []
+
         return result
+
+    @staticmethod
+    def _detect_confirmed_patterns(
+        df: pd.DataFrame,
+        *,
+        pattern_bars: Optional[pd.DataFrame] = None,
+        closed_through: Optional[date] = None,
+        expected_sessions: Optional[Sequence[date]] = None,
+    ) -> List[Dict[str, str]]:
+        """Detect compact confirmed candlestick patterns without altering trend scoring.
+
+        - When ``pattern_bars`` is explicitly supplied (live pipeline path), requires
+          a verified ``closed_through`` date; unknown cutoff or empty bars fail closed.
+        - Direct ``analyze(df, code)`` calls omit ``pattern_bars`` and remain 100%
+          deterministic against the caller's DataFrame without consulting wall clocks.
+        """
+        from src.core.candlestick_patterns import (
+            detect_candlestick_patterns,
+            select_report_patterns,
+        )
+
+        if pattern_bars is not None:
+            if closed_through is None or pattern_bars.empty:
+                return []
+            # When live pipeline explicitly supplies expected_sessions=[] (or fails to resolve),
+            # fail closed only if caller explicitly requested session-grid enforcement.
+            if expected_sessions is not None and len(expected_sessions) == 0:
+                return []
+            source_df = pattern_bars
+            require_exact = True
+        else:
+            source_df = df
+            require_exact = closed_through is not None
+
+        hits = detect_candlestick_patterns(
+            source_df,
+            days=60,
+            closed_through=closed_through,
+            expected_sessions=expected_sessions,
+            require_exact_closed_through=require_exact,
+            min_bars=20,
+        )
+        return select_report_patterns(hits)
     
     def _calculate_mas(self, df: pd.DataFrame) -> pd.DataFrame:
         """计算均线"""
@@ -306,30 +527,16 @@ class StockTrendAnalyzer:
         计算 RSI 指标（Wilder's EMA / SMMA 口径）
 
         公式：
-        - avg_gain / avg_loss 使用 ewm(alpha=1/period, adjust=False)
+        - avg_gain / avg_loss 以前 period 个涨跌幅的简单均值起算，再按 Wilder 递推（与 TA-Lib 一致）
         - RS = avg_gain / avg_loss
         - RSI = 100 - (100 / (1 + RS))
         """
         df = df.copy()
 
         for period in [self.RSI_SHORT, self.RSI_MID, self.RSI_LONG]:
-            # 计算价格变化
-            delta = df['close'].diff()
-
-            # 分离上涨和下跌
-            gain = delta.where(delta > 0, 0)
-            loss = -delta.where(delta < 0, 0)
-
-            # 使用 Wilder's EMA / SMMA 口径，与常见 RSI 图表工具保持一致。
-            avg_gain = gain.ewm(alpha=1 / period, adjust=False).mean()
-            avg_loss = loss.ewm(alpha=1 / period, adjust=False).mean()
-
-            # 计算 RS 和 RSI
-            rs = avg_gain / avg_loss
-            rsi = 100 - (100 / (1 + rs))
-
-            # 填充 NaN 值
-            rsi = rsi.fillna(50)  # 默认中性值
+            # 与选股、告警共用同一 Wilder RSI（src/utils/rsi.py），口径一致；
+            # 预热期与无波动时为中性值 50。
+            rsi = wilder_rsi(df['close'], period)
 
             # 添加到 DataFrame
             col_name = f'RSI_{period}'
@@ -416,11 +623,21 @@ class StockTrendAnalyzer:
         if len(df) < 5:
             return
         
+        if df.attrs.get("volume_unverified"):
+            result.volume_ratio_5d = None
+            result.volume_trend = "成交量数据无法核实"
+            return
+
         latest = df.iloc[-1]
         vol_5d_avg = df['volume'].iloc[-6:-1].mean()
         
-        if vol_5d_avg > 0:
-            result.volume_ratio_5d = float(latest['volume']) / vol_5d_avg
+        # An undefined ratio must not fall through as a zero-volume pullback.
+        ratio = float(latest['volume']) / float(vol_5d_avg) if vol_5d_avg > 0 and math.isfinite(vol_5d_avg) else None
+        if ratio is None or not math.isfinite(ratio):
+            result.volume_ratio_5d = None
+            result.volume_trend = "量比暂无数据"
+            return
+        result.volume_ratio_5d = ratio
         
         # 判断价格变化
         prev_close = df.iloc[-2]['close']
@@ -730,16 +947,24 @@ class StockTrendAnalyzer:
         result.signal_reasons = reasons
         result.risk_factors = risks
 
-        # 生成买入信号（调整阈值以适应新的100分制）
-        if score >= 75 and result.trend_status in [TrendStatus.STRONG_BULL, TrendStatus.BULL]:
+        # 生成买入信号（与 canonical decision scale 保持一致）
+        score_signal = signal_key_for_score(score)
+        if score_signal == "strong_buy" and result.trend_status in [TrendStatus.STRONG_BULL, TrendStatus.BULL]:
             result.buy_signal = BuySignal.STRONG_BUY
-        elif score >= 60 and result.trend_status in [TrendStatus.STRONG_BULL, TrendStatus.BULL, TrendStatus.WEAK_BULL]:
+        elif score_signal in {"strong_buy", "buy"} and result.trend_status in [
+            TrendStatus.STRONG_BULL,
+            TrendStatus.BULL,
+            TrendStatus.WEAK_BULL,
+        ]:
             result.buy_signal = BuySignal.BUY
-        elif score >= 45:
-            result.buy_signal = BuySignal.HOLD
-        elif score >= 30:
+        elif score_signal in {"strong_buy", "buy"} and result.trend_status in [
+            TrendStatus.CONSOLIDATION,
+            TrendStatus.WEAK_BEAR,
+        ]:
             result.buy_signal = BuySignal.WAIT
-        elif result.trend_status in [TrendStatus.BEAR, TrendStatus.STRONG_BEAR]:
+        elif score_signal == "watch":
+            result.buy_signal = BuySignal.WAIT
+        elif score_signal == "sell" or result.trend_status in [TrendStatus.BEAR, TrendStatus.STRONG_BEAR]:
             result.buy_signal = BuySignal.STRONG_SELL
         else:
             result.buy_signal = BuySignal.SELL
@@ -754,6 +979,8 @@ class StockTrendAnalyzer:
         Returns:
             格式化的分析文本
         """
+        ratio = result.volume_ratio_5d
+        ratio_text = f"{ratio:.2f}" if ratio is not None else "暂无数据"
         lines = [
             f"=== {result.code} 趋势分析 ===",
             f"",
@@ -768,7 +995,7 @@ class StockTrendAnalyzer:
             f"   MA20: {result.ma20:.2f} (乖离 {result.bias_ma20:+.2f}%)",
             f"",
             f"📊 量能分析: {result.volume_status.value}",
-            f"   量比(vs5日): {result.volume_ratio_5d:.2f}",
+            f"   量比(vs5日): {ratio_text}",
             f"   量能趋势: {result.volume_trend}",
             f"",
             f"📈 MACD指标: {result.macd_status.value}",
@@ -787,15 +1014,24 @@ class StockTrendAnalyzer:
             f"   综合评分: {result.signal_score}/100",
         ]
 
+        if result.quant_factors:
+            from src.quant_factors import format_quant_factors_summary
+
+            qf_summary = format_quant_factors_summary(result.quant_factors)
+            if qf_summary:
+                lines.append("")
+                lines.append("📐 量化多因子指标:")
+                lines.append(qf_summary)
+
         if result.signal_reasons:
-            lines.append(f"")
-            lines.append(f"✅ 买入理由:")
+            lines.append("")
+            lines.append("✅ 买入理由:")
             for reason in result.signal_reasons:
                 lines.append(f"   {reason}")
 
         if result.risk_factors:
-            lines.append(f"")
-            lines.append(f"⚠️ 风险因素:")
+            lines.append("")
+            lines.append("⚠️ 风险因素:")
             for risk in result.risk_factors:
                 lines.append(f"   {risk}")
 

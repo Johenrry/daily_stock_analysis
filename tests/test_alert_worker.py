@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -21,9 +23,11 @@ from src.services.alert_indicators import (
     compute_required_bars,
     evaluate_indicator_alert,
     normalize_indicator_parameters,
+    normalize_ohlcv,
 )
 from src.services.alert_service import AlertService
 from src.services.alert_worker import AlertWorker
+from src.services.decision_signal_service import DecisionSignalService
 from src.storage import DatabaseManager
 
 
@@ -31,7 +35,7 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
     def test_required_bars_and_requested_days_are_stable(self) -> None:
         cases = {
             "ma_price_cross": ({"window": 20, "direction": "above"}, 21),
-            "rsi_threshold": ({"period": 12, "threshold": 70, "direction": "above"}, 13),
+            "rsi_threshold": ({"period": 12, "threshold": 70, "direction": "above"}, 14),
             "macd_cross": (
                 {"fast_period": 12, "slow_period": 26, "signal_period": 9, "direction": "bullish_cross"},
                 36,
@@ -84,12 +88,34 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
         self.assertEqual(level_only.status, "not_triggered")
 
     def test_rsi_uses_wilder_not_sma(self) -> None:
-        close = pd.Series([10.0, 9.0, 11.0])
+        # Wilder seeds with the mean of the first `period` changes (TA-Lib), then
+        # smooths; a rolling SMA re-averages only the last `period` changes.
+        close = pd.Series([10.0, 9.0, 11.0, 10.0, 12.0])
         old_sma_rsi = 66.66666666666666
         wilder_rsi = _calculate_rsi(close, 2)
 
         self.assertNotAlmostEqual(float(wilder_rsi.iloc[-1]), old_sma_rsi)
-        self.assertAlmostEqual(float(wilder_rsi.iloc[-1]), 80.0)
+        self.assertAlmostEqual(float(wilder_rsi.iloc[-1]), 76.92307692307692)
+
+    def test_rsi_alert_never_crosses_from_warmup_placeholder(self) -> None:
+        # Review OR-COR-f904fc32: 13 bars only give one real RSI12, so an alert
+        # must not compare it with the warm-up placeholder (50 -> 100 "cross").
+        params_up = normalize_indicator_parameters(
+            "rsi_threshold", {"period": 12, "threshold": 70, "direction": "above"}
+        )
+        params_down = normalize_indicator_parameters(
+            "rsi_threshold", {"period": 12, "threshold": 30, "direction": "below"}
+        )
+        for bars, expected in ((13, "degraded"), (14, "not_triggered")):
+            dates = pd.date_range("2026-01-01", periods=bars)
+            rising = pd.DataFrame({"日期": dates, "收盘": [float(100 + i) for i in range(bars)]})
+            falling = pd.DataFrame({"日期": dates, "收盘": [float(100 - i) for i in range(bars)]})
+            with self.subTest(bars=bars, direction="above"):
+                self.assertEqual(evaluate_indicator_alert("rsi_threshold", "TEST", params_up, rising).status, expected)
+            with self.subTest(bars=bars, direction="below"):
+                self.assertEqual(
+                    evaluate_indicator_alert("rsi_threshold", "TEST", params_down, falling).status, expected
+                )
 
     def test_indicator_formulas_cover_rsi_macd_kdj_cci_and_chinese_columns(self) -> None:
         rsi_params = normalize_indicator_parameters("rsi_threshold", {
@@ -101,7 +127,7 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
             "rsi_threshold",
             "TEST",
             rsi_params,
-            pd.DataFrame({"日期": pd.date_range("2026-01-01", periods=3), "收盘": [10, 9, 11]}),
+            pd.DataFrame({"日期": pd.date_range("2026-01-01", periods=4), "收盘": [10, 11, 9, 12]}),
         )
 
         macd_params = normalize_indicator_parameters("macd_cross", {
@@ -158,7 +184,8 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
         )
 
         self.assertEqual(rsi.status, "triggered")
-        self.assertAlmostEqual(rsi.observed_value, 80.0)
+        # Changes +1, -2 seed RSI2 at 33.33; then +3 smooths to gain 1.75 / loss 0.5 = 77.78.
+        self.assertAlmostEqual(rsi.observed_value, 77.77777777777777)
         self.assertEqual(macd.status, "triggered")
         self.assertAlmostEqual(macd.observed_value, 0.321823559670782)
         self.assertEqual(kdj.status, "triggered")
@@ -220,6 +247,118 @@ class AlertIndicatorHelperTestCase(unittest.TestCase):
         self.assertEqual(result.message, "insufficient closed bars for edge evaluation")
         self.assertEqual(result.data_timestamp, pd.Timestamp("2026-05-18").to_pydatetime())
 
+    def test_normalize_ohlcv_drops_partial_today_regardless_of_order(self) -> None:
+        pre_close_now = pd.Timestamp("2026-05-19 15:00:00").to_pydatetime()
+        post_close_now = pd.Timestamp("2026-05-19 16:30:00").to_pydatetime()
+        ascending_df = pd.DataFrame({
+            "date": [date(2026, 5, 16), date(2026, 5, 17), date(2026, 5, 18), date(2026, 5, 19)],
+            "close": [10.0, 9.0, 12.0, 8.0],
+        })
+        descending_df = ascending_df.iloc[::-1].reset_index(drop=True)
+
+        for code in (None, "BHP.AX"):
+            with self.subTest(stock_code=code):
+                norm_asc = normalize_ohlcv(ascending_df, required_columns=("close",), stock_code=code, now=pre_close_now)
+                norm_desc = normalize_ohlcv(descending_df, required_columns=("close",), stock_code=code, now=pre_close_now)
+                self.assertEqual(norm_desc["date"].tolist(), norm_asc["date"].tolist())
+                self.assertEqual(norm_desc["close"].tolist(), [10.0, 9.0, 12.0])
+
+                norm_post = normalize_ohlcv(descending_df, required_columns=("close",), stock_code=code, now=post_close_now)
+                self.assertEqual(norm_post["close"].tolist(), [10.0, 9.0, 12.0, 8.0])
+                self.assertEqual(norm_post["date"].iloc[-1].date(), date(2026, 5, 19))
+
+        ma_params = normalize_indicator_parameters("ma_price_cross", {"window": 2, "direction": "above"})
+        eval_desc = evaluate_indicator_alert("ma_price_cross", "BHP.AX", ma_params, descending_df, now=pre_close_now)
+        self.assertEqual(eval_desc.status, "triggered")
+        self.assertEqual(eval_desc.data_timestamp, pd.Timestamp("2026-05-18").to_pydatetime())
+
+    def test_descending_unparseable_tail_and_partial_today_both_dropped(self) -> None:
+        pre_close_now = pd.Timestamp("2026-05-19 15:00:00").to_pydatetime()
+        df = pd.DataFrame({
+            "date": [date(2026, 5, 19), date(2026, 5, 18), date(2026, 5, 17), date(2026, 5, 16), "not-a-date"],
+            "close": [8.0, 12.0, 9.0, 10.0, 99.0],
+        })
+        norm = normalize_ohlcv(df, required_columns=("close",), stock_code="BHP.AX", now=pre_close_now)
+        self.assertEqual(norm["close"].tolist(), [10.0, 9.0, 12.0])
+        self.assertEqual(norm["date"].iloc[-1].date(), date(2026, 5, 18))
+
+    def test_mixed_utc_offset_dst_dates_drop_partial_today_regardless_of_order(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        pre_close_now = pd.Timestamp("2026-04-08 12:00:00").to_pydatetime()
+        ma_params = normalize_indicator_parameters("ma_price_cross", {"window": 2, "direction": "above"})
+        iso_dates = [
+            "2026-04-01T00:00:00+11:00",
+            "2026-04-02T00:00:00+11:00",
+            "2026-04-07T00:00:00+10:00",
+            "2026-04-08T00:00:00+10:00",
+        ]
+        asc_df = pd.DataFrame({"date": iso_dates, "close": [10.0, 9.0, 8.0, 12.0]})
+        desc_df = asc_df.iloc[::-1].reset_index(drop=True)
+
+        for label, df in (("ascending_iso", asc_df), ("descending_iso", desc_df)):
+            with self.subTest(order=label):
+                eval_res = evaluate_indicator_alert("ma_price_cross", "BHP.AX", ma_params, df, now=pre_close_now)
+                self.assertEqual(eval_res.status, "not_triggered")
+                self.assertEqual(eval_res.data_timestamp, pd.Timestamp("2026-04-07").to_pydatetime())
+
+        tz11 = timezone(timedelta(hours=11))
+        tz10 = timezone(timedelta(hours=10))
+        tz_objects = pd.Series(
+            [
+                datetime(2026, 4, 1, tzinfo=tz11),
+                datetime(2026, 4, 2, tzinfo=tz11),
+                datetime(2026, 4, 7, tzinfo=tz10),
+                datetime(2026, 4, 8, tzinfo=tz10),
+            ],
+            dtype=object,
+        )
+        obj_asc_df = pd.DataFrame({"date": tz_objects, "close": [10.0, 9.0, 8.0, 12.0]})
+        eval_obj = evaluate_indicator_alert("ma_price_cross", "BHP.AX", ma_params, obj_asc_df, now=pre_close_now)
+        self.assertEqual(eval_obj.status, "not_triggered")
+        self.assertEqual(eval_obj.data_timestamp, pd.Timestamp("2026-04-07").to_pydatetime())
+
+    def test_mixed_date_format_fallback_preserves_already_parsed_entries(self) -> None:
+        pre_close_now = pd.Timestamp("2026-04-08 12:00:00").to_pydatetime()
+        ma_params = normalize_indicator_parameters("ma_price_cross", {"window": 2, "direction": "above"})
+        mixed_dates = ["31/03/2026", "2026-04-01", "07/04/2026", "08/04/2026"]
+        asc_df = pd.DataFrame({"date": mixed_dates, "close": [10.0, 9.0, 8.0, 12.0]})
+
+        for stock_code in (None, "BHP.AX", "AAPL"):
+            with self.subTest(stock_code=stock_code):
+                norm = normalize_ohlcv(asc_df, required_columns=("close",), stock_code=stock_code, now=pre_close_now)
+                self.assertEqual(
+                    [ts.date() for ts in norm["date"]],
+                    [date(2026, 3, 31), date(2026, 4, 1), date(2026, 4, 7)],
+                )
+                self.assertEqual(norm["close"].tolist(), [10.0, 9.0, 8.0])
+
+        eval_bhp = evaluate_indicator_alert("ma_price_cross", "BHP.AX", ma_params, asc_df, now=pre_close_now)
+        self.assertEqual(eval_bhp.status, "not_triggered")
+        self.assertEqual(eval_bhp.data_timestamp, pd.Timestamp("2026-04-07").to_pydatetime())
+
+        eval_aapl = evaluate_indicator_alert("ma_price_cross", "AAPL", ma_params, asc_df, now=pre_close_now)
+        self.assertEqual(eval_aapl.status, "not_triggered")
+        self.assertEqual(eval_aapl.data_timestamp, pd.Timestamp("2026-04-07").to_pydatetime())
+
+    def test_unparseable_row_keeps_physical_tail_fallback_boundary_in_both_orders(self) -> None:
+        pre_close_now = pd.Timestamp("2026-05-19 15:00:00").to_pydatetime()
+        asc_df = pd.DataFrame({
+            "date": [date(2026, 5, 16), date(2026, 5, 17), date(2026, 5, 18), date(2026, 5, 19), "not-a-date"],
+            "close": [10.0, 9.0, 12.0, 8.0, 99.0],
+        })
+        desc_df = asc_df.iloc[::-1].reset_index(drop=True)
+
+        # Parseable today's partial bar is dropped in both orders, while the
+        # unparseable NaT row is still handled only at the physical tail.
+        norm_asc = normalize_ohlcv(asc_df, required_columns=("close",), stock_code=None, now=pre_close_now)
+        self.assertEqual(norm_asc["close"].tolist(), [10.0, 9.0, 12.0])
+
+        norm_desc = normalize_ohlcv(desc_df, required_columns=("close",), stock_code=None, now=pre_close_now)
+        self.assertEqual(norm_desc["close"].tolist(), [99.0, 10.0, 9.0, 12.0])
+        self.assertTrue(pd.isna(norm_desc["date"].iloc[0]))
+        self.assertEqual(norm_desc["date"].iloc[-1].date(), date(2026, 5, 18))
+
 
 class AlertWorkerTestCase(unittest.TestCase):
     def setUp(self) -> None:
@@ -254,6 +393,7 @@ class AlertWorkerTestCase(unittest.TestCase):
         return SimpleNamespace(
             agent_event_monitor_enabled=True,
             agent_event_alert_rules_json=raw_rules,
+            trading_day_check_enabled=False,
         )
 
     def _create_rule(self, **overrides) -> dict:
@@ -312,6 +452,218 @@ class AlertWorkerTestCase(unittest.TestCase):
         else:
             notifier.send_with_results.side_effect = list(results)
         return notifier
+
+    def test_p6_triggered_stock_alert_links_latest_active_decision_signal(self) -> None:
+        self._create_rule(target="600519")
+        signal_service = DecisionSignalService()
+        signal_service.create_signal({
+            "stock_code": "600519",
+            "stock_name": "贵州茅台",
+            "market": "cn",
+            "source_type": "analysis",
+            "source_report_id": 1390,
+            "trace_id": "analysis-1390",
+            "trigger_source": "api",
+            "action": "sell",
+            "reason": "跌破关键支撑",
+            "watch_conditions": "观察能否收回均线",
+            "risk_summary": "下行风险扩大",
+        })
+        notifier = self._notifier()
+        worker = AlertWorker(
+            config_provider=lambda: self._config(),
+            service=self.service,
+            decision_signal_service=signal_service,
+            notifier=notifier,
+        )
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+        ):
+            stats = worker.run_once()
+
+        self.assertEqual(stats["triggered"], 1)
+        all_signals = signal_service.list_signals(stock_code="600519", market="cn", page_size=10)["items"]
+        self.assertEqual(len(all_signals), 1)
+        self.assertEqual(all_signals[0]["source_type"], "analysis")
+        trigger = self._triggers(status="triggered")[0]
+        summary = trigger["decision_signal_summary"]
+        self.assertEqual(summary["id"], all_signals[0]["id"])
+        self.assertEqual(summary["action"], "sell")
+        alert_text = notifier.send_with_results.call_args.args[0]
+        self.assertIn("AI 决策信号", alert_text)
+        self.assertIn("跌破关键支撑", alert_text)
+        self.assertIn("观察能否收回均线", alert_text)
+
+    def test_p6_triggered_stock_alert_creates_alert_signal_when_no_active_signal(self) -> None:
+        self._create_rule(target="600519")
+        signal_service = DecisionSignalService()
+        notifier = self._notifier()
+        worker = AlertWorker(
+            config_provider=lambda: self._config(),
+            service=self.service,
+            decision_signal_service=signal_service,
+            notifier=notifier,
+        )
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+        ):
+            stats = worker.run_once()
+
+        self.assertEqual(stats["triggered"], 1)
+        signals = signal_service.list_signals(source_type="alert", stock_code="600519", market="cn", page_size=10)[
+            "items"
+        ]
+        self.assertEqual(len(signals), 1)
+        item = signals[0]
+        self.assertEqual(item["action"], "alert")
+        self.assertEqual(item["trigger_source"], "alert")
+        self.assertEqual(item["source_agent"], "alert_worker")
+        self.assertIsNone(item["market_phase"])
+        self.assertTrue(str(item["trace_id"]).startswith("alert-rule-"))
+        self.assertEqual(item["metadata"]["rule_id"], 1)
+        self.assertEqual(item["metadata"]["alert_type"], "price_cross")
+        self.assertEqual(self._triggers(status="triggered")[0]["decision_signal_summary"]["id"], item["id"])
+
+    def test_p6_alert_signal_trace_id_is_idempotent_for_same_rule(self) -> None:
+        self._create_rule(target="600519")
+        signal_service = DecisionSignalService()
+        notifier = self._notifier(
+            self._dispatch_result(False, dispatched=True),
+            self._dispatch_result(False, dispatched=True),
+        )
+        worker = AlertWorker(
+            config_provider=lambda: self._config(),
+            service=self.service,
+            decision_signal_service=signal_service,
+            notifier=notifier,
+        )
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+        ):
+            worker.run_once()
+            worker.run_once()
+
+        signals = signal_service.list_signals(source_type="alert", stock_code="600519", market="cn", page_size=10)[
+            "items"
+        ]
+        self.assertEqual(len(signals), 1)
+        self.assertIsNone(signals[0]["market_phase"])
+        self.assertEqual(len(self._triggers(status="triggered")), 2)
+
+    def test_p6_non_stock_alert_targets_skip_decision_signal_write(self) -> None:
+        signal_service = MagicMock()
+        worker = AlertWorker(
+            config_provider=lambda: self._config(),
+            service=self.service,
+            decision_signal_service=signal_service,
+        )
+        for runtime_rule in (
+            SimpleNamespace(
+                key="market:cn",
+                rule=SimpleNamespace(target_scope="market", target="cn", metadata={}),
+                source="db",
+                severity="warning",
+                effective_target="cn",
+                display_target="cn",
+            ),
+            SimpleNamespace(
+                key="portfolio_account:all",
+                rule=SimpleNamespace(target_scope="portfolio_account", target="all", metadata={}),
+                source="db",
+                severity="warning",
+                effective_target="portfolio_account:all",
+                display_target="all accounts",
+            ),
+            SimpleNamespace(
+                key="single_symbol:SPX",
+                rule=SimpleNamespace(
+                    target_scope="single_symbol",
+                    stock_code="SPX",
+                    metadata={},
+                ),
+                source="db",
+                severity="warning",
+                effective_target="SPX",
+                display_target="SPX",
+            ),
+        ):
+            worker._attach_decision_signal_summary_safely(runtime_rule, {"record_status": "triggered"})
+
+        signal_service.get_latest_active.assert_not_called()
+        signal_service.create_signal.assert_not_called()
+
+    def test_p6_notification_failure_does_not_block_alert_signal_write(self) -> None:
+        self._create_rule(target="600519")
+        signal_service = DecisionSignalService()
+
+        class FailingNotifier:
+            def send_with_results(self, *_args, **_kwargs):
+                raise RuntimeError("webhook token=secret failed")
+
+        worker = AlertWorker(
+            config_provider=lambda: self._config(),
+            service=self.service,
+            decision_signal_service=signal_service,
+            notifier=FailingNotifier(),
+        )
+
+        with patch(
+            "src.agent.events.EventMonitor._get_realtime_quote",
+            new=AsyncMock(return_value=SimpleNamespace(price=1810.0)),
+        ):
+            stats = worker.run_once()
+
+        self.assertEqual(stats["triggered"], 1)
+        self.assertEqual(stats["recorded"], 1)
+        self.assertEqual(stats["notified"], 0)
+        self.assertEqual(len(self._triggers(status="triggered")), 1)
+        signals = signal_service.list_signals(source_type="alert", stock_code="600519", market="cn", page_size=10)[
+            "items"
+        ]
+        self.assertEqual(len(signals), 1)
+
+    def test_triggered_diagnostics_merge_visibility_and_market_scope_uses_region(self) -> None:
+        worker = AlertWorker(config_provider=lambda: self._config(), service=self.service)
+        runtime_rule = SimpleNamespace(
+            target_scope="market",
+            target="cn",
+            effective_target="cn",
+        )
+        result = {
+            "status": "triggered",
+            "diagnostics": '{"existing":"keep"}',
+        }
+
+        with patch(
+            "src.services.alert_worker.build_market_phase_context",
+            return_value={
+                "phase": "intraday",
+                "market": "cn",
+                "trigger_source": "alert",
+                "is_trading_day": True,
+                "is_partial_bar": True,
+            },
+        ) as build_context, patch(
+            "src.services.alert_worker.get_market_for_stock",
+            side_effect=AssertionError("market scope must not infer stock market"),
+        ):
+            diagnostics = worker._diagnostics_for_status("triggered", result, runtime_rule)
+
+        payload = json.loads(diagnostics)
+        self.assertEqual(payload["existing"], "keep")
+        visibility = payload["analysis_visibility"]
+        self.assertEqual(visibility["source"], "alert_trigger_market_context")
+        self.assertEqual(visibility["market_phase_summary"]["phase"], "intraday")
+        self.assertEqual(visibility["market_phase_summary"]["market"], "cn")
+        self.assertTrue(visibility["market_phase_summary"]["is_partial_bar"])
+        build_context.assert_called_once()
+        self.assertEqual(build_context.call_args.kwargs["market"], "cn")
 
     def test_enabled_db_rule_triggers_and_disabled_rule_is_ignored(self) -> None:
         enabled_rule = self._create_rule(target="600519")
@@ -632,10 +984,91 @@ class AlertWorkerTestCase(unittest.TestCase):
         self.assertEqual(len(triggers), 1)
         self.assertEqual(triggers[0]["target"], "000858")
         self.assertEqual(triggers[0]["observed_value"], 5000.0)
-        self.assertAlmostEqual(triggers[0]["threshold"], 4666.666666666667)
+        self.assertAlmostEqual(triggers[0]["threshold"], 2000.0)
         self.assertEqual(triggers[0]["data_source"], "daily_data")
         self.assertEqual(triggers[0]["data_timestamp"], "2026-05-15T00:00:00")
         notifier.send_with_results.assert_called_once()
+
+    def _run_volume_rule(self, volumes: list[int], multiplier: float) -> dict:
+        rule = self._create_rule(
+            name="Volume window",
+            target="600519",
+            alert_type="volume_spike",
+            parameters={"multiplier": multiplier},
+        )
+        manager = MagicMock()
+        # days=20 asks the fetcher for 40 calendar days, which is ~29 sessions.
+        dates = [d.date() for d in pd.bdate_range(end="2026-11-16", periods=len(volumes))]
+        manager.get_daily_data.return_value = (
+            pd.DataFrame({"date": dates, "volume": volumes}),
+            "unit-test",
+        )
+
+        async def _run_inline(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        with patch("data_provider.DataFetcherManager", return_value=manager), \
+             patch("src.services.alert_service.asyncio.to_thread", new=_run_inline):
+            return self.service.test_rule(rule["id"])
+
+    def test_volume_spike_compares_latest_with_prior_20_sessions(self) -> None:
+        # 8 older high-volume sessions fall outside the 20-session window;
+        # the prior 20 sessions average 100, so 310 is a 3.1x spike.
+        result = self._run_volume_rule([1000] * 8 + [100] * 20 + [310], multiplier=3.0)
+
+        self.assertEqual(result["status"], "triggered", result)
+        self.assertTrue(result["triggered"])
+        self.assertAlmostEqual(result["target_results"][0]["threshold"], 300.0)
+        self.assertIn("3.1x avg", result["message"])
+
+    def test_volume_spike_average_excludes_latest_bar(self) -> None:
+        result = self._run_volume_rule([100] * 20 + [310], multiplier=3.0)
+
+        self.assertEqual(result["status"], "triggered", result)
+        self.assertAlmostEqual(result["target_results"][0]["threshold"], 300.0)
+
+    def test_volume_spike_single_bar_has_no_average(self) -> None:
+        result = self._run_volume_rule([310], multiplier=3.0)
+
+        self.assertFalse(result["triggered"])
+        self.assertEqual(result["target_results"][0]["record_status"], "degraded", result)
+
+    def test_volume_spike_event_monitor_matches_alert_service(self) -> None:
+        # The legacy EventMonitor.check_all path and the AlertService worker/API
+        # dry-run path must reach the same verdict for the same daily bars.
+        from src.agent.events import EventMonitor, VolumeAlert
+
+        cases = {
+            "old high-volume bars outside window": ([1000] * 8 + [100] * 20 + [310], True),
+            "latest bar excluded from baseline": ([100] * 20 + [310], True),
+            "below threshold": ([1000] * 8 + [100] * 20 + [290], False),
+            "single bar": ([310], False),
+        }
+
+        async def _run_inline(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        for label, (volumes, expected) in cases.items():
+            with self.subTest(label):
+                service_result = self._run_volume_rule(volumes, multiplier=3.0)
+
+                manager = MagicMock()
+                dates = [d.date() for d in pd.bdate_range(end="2026-11-16", periods=len(volumes))]
+                manager.get_daily_data.return_value = (
+                    pd.DataFrame({"date": dates, "volume": volumes}),
+                    "unit-test",
+                )
+                monitor = EventMonitor()
+                monitor.add_alert(VolumeAlert(stock_code="600519", multiplier=3.0))
+                with patch("data_provider.DataFetcherManager", return_value=manager), \
+                     patch("src.agent.events.asyncio.to_thread", new=_run_inline):
+                    monitor_triggered = asyncio.run(monitor.check_all())
+
+                self.assertEqual(service_result["triggered"], expected, service_result)
+                self.assertEqual(bool(monitor_triggered), expected, label)
+                if expected:
+                    self.assertIn("3.1x avg", service_result["message"])
+                    self.assertIn("3.1× avg", monitor_triggered[0].message)
 
     def test_volume_spike_history_deduplicates_same_daily_signal(self) -> None:
         rule = self._create_rule(
@@ -994,6 +1427,77 @@ class AlertWorkerTestCase(unittest.TestCase):
         self.assertEqual(stats["loaded"], 0)
         self.assertEqual(stats["evaluated"], 0)
         self.assertEqual(self._triggers(), [])
+
+    def test_market_light_rule_triggers_with_market_payload_and_deduplicates_trade_date(self) -> None:
+        rule = self._create_rule(
+            name="Market risk-off",
+            target_scope="market",
+            target="cn",
+            alert_type="market_light_status",
+            parameters={"statuses": ["red", "yellow"]},
+        )
+        snapshot = {
+            "region": "cn",
+            "trade_date": "2026-03-07",
+            "status": "red",
+            "score": 35,
+            "label": "偏防守",
+            "temperature_label": "偏弱",
+            "reasons": ["test"],
+            "guidance": "test",
+            "dimensions": {
+                "breadth": {"score": 20, "available": True},
+                "index": {"score": 30, "available": True},
+                "limit": {"score": 10, "available": True},
+            },
+            "data_quality": "ok",
+        }
+        notifier = self._notifier()
+        worker = AlertWorker(config_provider=lambda: self._config(), service=self.service, notifier=notifier)
+
+        with patch("src.services.market_light_alerts.build_current_snapshot", return_value=snapshot):
+            first = worker.run_once()
+            second = worker.run_once()
+
+        self.assertEqual(first["triggered"], 1)
+        self.assertEqual(first["recorded"], 1)
+        self.assertEqual(second["triggered"], 1)
+        self.assertEqual(second["recorded"], 0)
+        notifier.send_with_results.assert_called_once()
+        self.assertEqual(notifier.send_with_results.call_args.kwargs["route_type"], "alert")
+        triggers = self._triggers(rule_id=rule["id"], status="triggered")
+        self.assertEqual(len(triggers), 1)
+        self.assertEqual(triggers[0]["target"], "cn")
+        self.assertEqual(triggers[0]["observed_value"], 35.0)
+        self.assertEqual(triggers[0]["data_source"], "market_light")
+        self.assertEqual(triggers[0]["data_timestamp"], "2026-03-07T00:00:00")
+
+    def test_market_light_rule_skips_non_trading_day_when_check_enabled(self) -> None:
+        self._create_rule(
+            name="Market risk-off",
+            target_scope="market",
+            target="cn",
+            alert_type="market_light_status",
+            parameters={"statuses": ["red"]},
+        )
+        config = SimpleNamespace(
+            agent_event_monitor_enabled=True,
+            agent_event_alert_rules_json="",
+            trading_day_check_enabled=True,
+        )
+        worker = AlertWorker(config_provider=lambda: config, service=self.service)
+
+        with patch("src.services.market_light_alerts.get_open_markets_today", return_value=set()), patch(
+            "src.services.market_light_alerts.build_current_snapshot"
+        ) as build_snapshot:
+            stats = worker.run_once()
+
+        self.assertEqual(stats["skipped"], 1)
+        build_snapshot.assert_not_called()
+        triggers = self._triggers(status="skipped")
+        self.assertEqual(len(triggers), 1)
+        self.assertEqual(triggers[0]["target"], "cn")
+        self.assertEqual(triggers[0]["data_source"], "market_light")
 
     def test_single_rule_failure_does_not_block_other_rules(self) -> None:
         self._create_rule(target="600519")

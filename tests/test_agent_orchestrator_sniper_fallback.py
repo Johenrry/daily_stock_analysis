@@ -8,9 +8,6 @@ from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from tests.litellm_stub import ensure_litellm_stub
-
-ensure_litellm_stub()
 
 from src.agent.orchestrator import AgentOrchestrator
 from src.agent.protocols import AgentContext
@@ -36,7 +33,7 @@ class TestAgentOrchestratorSniperFallback(unittest.TestCase):
             },
         }
 
-        normalized = orch._normalize_dashboard_payload(payload, ctx)
+        normalized = orch._finalize_dashboard_payload(payload, ctx)
 
         self.assertIsNotNone(normalized)
         sniper = normalized["dashboard"]["battle_plan"]["sniper_points"]
@@ -67,7 +64,7 @@ class TestAgentOrchestratorSniperFallback(unittest.TestCase):
             },
         }
 
-        normalized = orch._normalize_dashboard_payload(payload, ctx)
+        normalized = orch._finalize_dashboard_payload(payload, ctx)
 
         self.assertIsNotNone(normalized)
         sniper = normalized["dashboard"]["battle_plan"]["sniper_points"]

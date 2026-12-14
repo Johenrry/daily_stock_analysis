@@ -5,10 +5,13 @@ FinnhubFetcher offline unit tests.
 
 import os
 import sys
+import time
 import unittest
 from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+
+from src.config import Config
 
 
 def _make_mock_response(json_data, status_code=200):
@@ -84,6 +87,31 @@ class TestFinnhubFetcherFetchRaw(unittest.TestCase):
         df = self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
         self.assertFalse(df.empty)
         self.assertIn('c', df.columns)
+
+    @patch('data_provider.finnhub_fetcher.requests.get')
+    def test_fetch_raw_date_bounds_cover_end_day_in_utc(self, mock_get):
+        mock_get.return_value = _make_mock_response({
+            'c': [150.0], 'h': [151.0], 'l': [149.0], 'o': [149.5],
+            't': [1718064000], 'v': [1000000], 's': 'ok',
+        })
+        old_tz = os.environ.get('TZ')
+        os.environ['TZ'] = 'Asia/Shanghai'
+        try:
+            if hasattr(time, 'tzset'):
+                time.tzset()
+            self.fetcher._fetch_raw_data('AAPL', '2024-06-10', '2024-06-11')
+        finally:
+            if old_tz is None:
+                os.environ.pop('TZ', None)
+            else:
+                os.environ['TZ'] = old_tz
+            if hasattr(time, 'tzset'):
+                time.tzset()
+        params = mock_get.call_args.kwargs['params']
+        # 2024-06-10 00:00:00 UTC
+        self.assertEqual(params['from'], 1717977600)
+        # 2024-06-11 23:59:59 UTC, so the 2024-06-11 candle (00:00 UTC) is included
+        self.assertEqual(params['to'], 1718150399)
 
     @patch('data_provider.finnhub_fetcher.requests.get')
     def test_fetch_raw_empty_response(self, mock_get):
@@ -173,7 +201,7 @@ class TestFinnhubFetcherInit(unittest.TestCase):
 
     @patch('src.config.get_config')
     def test_init_with_key(self, mock_config):
-        mock_config.return_value = MagicMock(finnhub_api_key='sk-test-123')
+        mock_config.return_value = Config(finnhub_api_key='sk-test-123')
         from data_provider.finnhub_fetcher import FinnhubFetcher
         f = FinnhubFetcher()
         self.assertEqual(f._api_key, 'sk-test-123')
@@ -182,7 +210,7 @@ class TestFinnhubFetcherInit(unittest.TestCase):
     @patch('src.config.get_config')
     def test_init_without_key(self, mock_config):
         os.environ.pop('FINNHUB_API_KEY', None)
-        mock_config.return_value = MagicMock(finnhub_api_key=None)
+        mock_config.return_value = Config(finnhub_api_key=None)
         from data_provider.finnhub_fetcher import FinnhubFetcher
         f = FinnhubFetcher()
         self.assertIsNone(f._api_key)
@@ -193,7 +221,7 @@ class TestFinnhubFetcherRegistration(unittest.TestCase):
 
     @patch('src.config.get_config')
     def test_registered_with_key(self, mock_config):
-        mock_config.return_value = MagicMock(
+        mock_config.return_value = Config(
             finnhub_api_key='sk-test',
             alphavantage_api_key=None,
             tushare_token=None,
@@ -206,10 +234,11 @@ class TestFinnhubFetcherRegistration(unittest.TestCase):
         mgr = DataFetcherManager()
         names = [f.name for f in mgr._get_fetchers_snapshot()]
         self.assertIn('FinnhubFetcher', names)
+        self.assertNotIn('TickPlusFetcher', names)
 
     @patch('src.config.get_config')
     def test_not_registered_without_key(self, mock_config):
-        mock_config.return_value = MagicMock(
+        mock_config.return_value = Config(
             finnhub_api_key=None,
             alphavantage_api_key=None,
             tushare_token=None,
@@ -222,6 +251,7 @@ class TestFinnhubFetcherRegistration(unittest.TestCase):
         mgr = DataFetcherManager()
         names = [f.name for f in mgr._get_fetchers_snapshot()]
         self.assertNotIn('FinnhubFetcher', names)
+        self.assertNotIn('TickPlusFetcher', names)
 
 
 class TestUSDailyRoutingFallback(unittest.TestCase):
@@ -230,7 +260,7 @@ class TestUSDailyRoutingFallback(unittest.TestCase):
     @patch('src.config.get_config')
     def test_us_routing_includes_new_fetchers(self, mock_config):
         """US stock get_daily_data source_order must contain Finnhub and AlphaVantage."""
-        mock_config.return_value = MagicMock(
+        mock_config.return_value = Config(
             finnhub_api_key='sk-test',
             alphavantage_api_key='av-test',
             tushare_token=None,
@@ -245,6 +275,7 @@ class TestUSDailyRoutingFallback(unittest.TestCase):
         # Verify both fetchers are registered
         names = [f.name for f in mgr._get_fetchers_snapshot()]
         self.assertIn('FinnhubFetcher', names)
+        self.assertNotIn('TickPlusFetcher', names)
         self.assertIn('AlphaVantageFetcher', names)
 
         # Verify the US routing source_order by checking the code path

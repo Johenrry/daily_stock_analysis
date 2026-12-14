@@ -7,11 +7,6 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-try:
-    import litellm  # noqa: F401
-except ModuleNotFoundError:
-    from tests.litellm_stub import ensure_litellm_stub
-    ensure_litellm_stub()
 
 from bot.commands.market import MarketCommand
 from bot.models import BotMessage, ChatType
@@ -122,6 +117,7 @@ class MarketCommandRegionFilterTestCase(unittest.TestCase):
             search_service=runtime_search,
             send_notification=True,
             override_region="cn,us",
+            trigger_source="bot",
         )
         kwargs = market_review_module.run_market_review.call_args.kwargs
         self.assertEqual(kwargs.get("override_region"), "cn,us")
@@ -147,6 +143,7 @@ class MarketCommandRegionFilterTestCase(unittest.TestCase):
             search_service=runtime_search,
             send_notification=True,
             override_region="cn,hk",
+            trigger_source="bot",
         )
         market_review_module.run_market_review.assert_called_once()
         kwargs = market_review_module.run_market_review.call_args.kwargs
@@ -192,6 +189,7 @@ class MarketCommandRegionFilterTestCase(unittest.TestCase):
             search_service=runtime_search,
             send_notification=True,
             override_region=None,
+            trigger_source="bot",
         )
         market_review_module.run_market_review.assert_called_once()
         kwargs = market_review_module.run_market_review.call_args.kwargs
@@ -235,7 +233,6 @@ class MarketCommandRegionFilterTestCase(unittest.TestCase):
 
         release_market_review_lock.assert_called_once_with(lock_token)
         self.assertEqual(response.text, "❌ 错误：大盘复盘启动失败，已释放运行锁；请稍后重试")
-
 
 
 if __name__ == "__main__":

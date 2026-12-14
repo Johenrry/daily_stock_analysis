@@ -204,6 +204,7 @@ class PortfolioRepository:
         amount: float,
         currency: str,
         note: Optional[str] = None,
+        source_uid: Optional[str] = None,
     ) -> PortfolioCashLedger:
         with self.portfolio_write_session() as session:
             row = self.add_cash_ledger_in_session(
@@ -214,6 +215,7 @@ class PortfolioRepository:
                 amount=amount,
                 currency=currency,
                 note=note,
+                source_uid=source_uid,
             )
             session.expunge(row)
             return row
@@ -266,6 +268,19 @@ class PortfolioRepository:
             return False
         with self.db.get_session() as session:
             return self.has_trade_uid_in_session(session=session, account_id=account_id, trade_uid=uid)
+
+    def has_cash_source_uid_in_session(
+        self, *, session: Any, account_id: int, source_uid: str
+    ) -> bool:
+        row = session.execute(
+            select(PortfolioCashLedger.id).where(
+                and_(
+                    PortfolioCashLedger.account_id == account_id,
+                    PortfolioCashLedger.source_uid == source_uid,
+                )
+            ).limit(1)
+        ).scalar_one_or_none()
+        return row is not None
 
     def has_trade_dedup_hash(self, account_id: int, dedup_hash: Optional[str]) -> bool:
         """Return True when dedup hash already exists in the account."""
@@ -362,6 +377,7 @@ class PortfolioRepository:
         amount: float,
         currency: str,
         note: Optional[str] = None,
+        source_uid: Optional[str] = None,
     ) -> PortfolioCashLedger:
         row = PortfolioCashLedger(
             account_id=account_id,
@@ -370,6 +386,7 @@ class PortfolioRepository:
             amount=amount,
             currency=currency,
             note=note,
+            source_uid=source_uid,
         )
         session.add(row)
         self._invalidate_account_cache_in_session(
@@ -590,8 +607,15 @@ class PortfolioRepository:
             if side:
                 conditions.append(PortfolioTrade.side == side)
 
-            data_query = select(PortfolioTrade)
-            count_query = select(func.count()).select_from(PortfolioTrade)
+            data_query = select(PortfolioTrade).join(
+                PortfolioAccount,
+                PortfolioAccount.id == PortfolioTrade.account_id,
+            )
+            count_query = select(func.count()).select_from(PortfolioTrade).join(
+                PortfolioAccount,
+                PortfolioAccount.id == PortfolioTrade.account_id,
+            )
+            conditions.append(PortfolioAccount.is_active.is_(True))
             if conditions:
                 where_clause = and_(*conditions)
                 data_query = data_query.where(where_clause)
@@ -627,8 +651,15 @@ class PortfolioRepository:
             if direction:
                 conditions.append(PortfolioCashLedger.direction == direction)
 
-            data_query = select(PortfolioCashLedger)
-            count_query = select(func.count()).select_from(PortfolioCashLedger)
+            data_query = select(PortfolioCashLedger).join(
+                PortfolioAccount,
+                PortfolioAccount.id == PortfolioCashLedger.account_id,
+            )
+            count_query = select(func.count()).select_from(PortfolioCashLedger).join(
+                PortfolioAccount,
+                PortfolioAccount.id == PortfolioCashLedger.account_id,
+            )
+            conditions.append(PortfolioAccount.is_active.is_(True))
             if conditions:
                 where_clause = and_(*conditions)
                 data_query = data_query.where(where_clause)
@@ -667,8 +698,15 @@ class PortfolioRepository:
             if action_type:
                 conditions.append(PortfolioCorporateAction.action_type == action_type)
 
-            data_query = select(PortfolioCorporateAction)
-            count_query = select(func.count()).select_from(PortfolioCorporateAction)
+            data_query = select(PortfolioCorporateAction).join(
+                PortfolioAccount,
+                PortfolioAccount.id == PortfolioCorporateAction.account_id,
+            )
+            count_query = select(func.count()).select_from(PortfolioCorporateAction).join(
+                PortfolioAccount,
+                PortfolioAccount.id == PortfolioCorporateAction.account_id,
+            )
+            conditions.append(PortfolioAccount.is_active.is_(True))
             if conditions:
                 where_clause = and_(*conditions)
                 data_query = data_query.where(where_clause)
@@ -777,10 +815,18 @@ class PortfolioRepository:
     ) -> List[PortfolioDailySnapshot]:
         """Load snapshot rows in ascending date order for risk monitoring."""
         with self.db.get_session() as session:
-            query = select(PortfolioDailySnapshot).where(
-                and_(
-                    PortfolioDailySnapshot.snapshot_date <= as_of,
-                    PortfolioDailySnapshot.cost_method == cost_method,
+            query = (
+                select(PortfolioDailySnapshot)
+                .join(
+                    PortfolioAccount,
+                    PortfolioAccount.id == PortfolioDailySnapshot.account_id,
+                )
+                .where(
+                    and_(
+                        PortfolioDailySnapshot.snapshot_date <= as_of,
+                        PortfolioDailySnapshot.cost_method == cost_method,
+                        PortfolioAccount.is_active.is_(True),
+                    )
                 )
             )
             if account_id is not None:
@@ -796,6 +842,40 @@ class PortfolioRepository:
             # Keep only the latest N calendar days window for risk calculations.
             cutoff_ordinal = as_of.toordinal() - lookback_days
             return [row for row in rows if row.snapshot_date.toordinal() >= cutoff_ordinal]
+
+    def list_cached_position_identities(
+        self,
+        *,
+        account_id: Optional[int] = None,
+    ) -> List[Tuple[str, str]]:
+        """Return market/symbol identities from cached non-zero positions only."""
+        with self.db.get_session() as session:
+            query = (
+                select(PortfolioPosition.market, PortfolioPosition.symbol)
+                .join(PortfolioAccount, PortfolioPosition.account_id == PortfolioAccount.id)
+                .where(
+                    PortfolioPosition.quantity > 0,
+                    PortfolioAccount.is_active.is_(True),
+                )
+            )
+            if account_id is not None:
+                query = query.where(PortfolioPosition.account_id == account_id)
+            rows = session.execute(
+                query.order_by(
+                    PortfolioPosition.market.asc(),
+                    PortfolioPosition.symbol.asc(),
+                )
+            ).all()
+            seen = set()
+            identities: List[Tuple[str, str]] = []
+            for market, symbol in rows:
+                market_text = str(market or "").strip().lower()
+                symbol_text = str(symbol or "").strip()
+                identity = (market_text, symbol_text)
+                if market_text and symbol_text and identity not in seen:
+                    seen.add(identity)
+                    identities.append(identity)
+            return identities
 
     # ------------------------------------------------------------------
     # Snapshot / position cache

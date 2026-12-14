@@ -9,7 +9,7 @@ Markets: US only
 
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import pandas as pd
@@ -45,8 +45,17 @@ class FinnhubFetcher(BaseFetcher):
             raise DataFetchError(f"[Finnhub] {stock_code} is not a US stock")
 
         symbol = stock_code.strip().upper()
-        start_ts = int(datetime.strptime(start_date, '%Y-%m-%d').timestamp())
-        end_ts = int(datetime.strptime(end_date, '%Y-%m-%d').timestamp())
+        # Finnhub daily candles are stamped at 00:00 UTC, so build the bounds in
+        # UTC and make the end bound cover the whole end day.
+        start_ts = int(
+            datetime.strptime(start_date, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()
+        )
+        end_ts = int(
+            (
+                datetime.strptime(end_date, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+                + timedelta(days=1)
+            ).timestamp()
+        ) - 1
 
         url = f"{_FINNHUB_BASE_URL}/stock/candle"
         params = {
@@ -87,13 +96,21 @@ class FinnhubFetcher(BaseFetcher):
             'o': 'open', 'h': 'high', 'l': 'low',
             'c': 'close', 'v': 'volume',
         })
-        df['pct_chg'] = df['close'].pct_change() * 100
-        df['pct_chg'] = df['pct_chg'].fillna(0).round(2)
+        from .base import derive_pct_chg_with_missing_dates
+
+        df = df.sort_values('date', ascending=True).reset_index(drop=True)
+        raw_pct_chg, pct_chg_missing_dates = derive_pct_chg_with_missing_dates(
+            df.get('date'),
+            df['close'],
+        )
+        df['pct_chg'] = raw_pct_chg.fillna(0).round(2)
         df['amount'] = df['volume'] * df['close']
         df['code'] = stock_code
 
         keep = ['code'] + STANDARD_COLUMNS
         df = df[[col for col in keep if col in df.columns]]
+        if pct_chg_missing_dates:
+            df.attrs['pct_chg_missing_dates'] = pct_chg_missing_dates
         return df
 
     def get_realtime_quote(self, stock_code: str) -> Optional[UnifiedRealtimeQuote]:

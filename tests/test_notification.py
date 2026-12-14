@@ -14,9 +14,11 @@ TODO:
     - 生成日报
 2. 添加 send_to_context 的测试
 """
+import json
 import os
 import sys
 import unittest
+from datetime import date
 from unittest import mock
 from typing import Optional
 
@@ -30,9 +32,11 @@ for optional_module in ("litellm", "json_repair"):
         sys.modules[optional_module] = mock.MagicMock()
 
 from src.config import Config
-from src.notification import NotificationService, NotificationChannel
+from src.notification import NotificationBuilder, NotificationChannel, NotificationService
 from src.notification_noise import reset_notification_noise_state
 from src.analyzer import AnalysisResult
+from src.share_image import build_share_image_html
+from bot.models import BotMessage, ChatType
 import requests
 
 
@@ -47,6 +51,56 @@ def _make_response(status_code: int, json: Optional[dict] = None) -> requests.Re
     if json:
         response.json = lambda: json
     return response
+
+
+def _attach_decision_signal_summary(result: AnalysisResult) -> AnalysisResult:
+    result.decision_signal_summary = {
+        "action": "sell",
+        "action_label": "卖出",
+        "horizon": "1d",
+        "reason": "技术面走弱",
+    }
+    return result
+
+
+def _make_feishu_message() -> BotMessage:
+    return BotMessage(
+        platform="feishu",
+        message_id="msg-1",
+        user_id="user-1",
+        user_name="tester",
+        chat_id="chat-1",
+        chat_type=ChatType.GROUP,
+        content="/a 600519",
+    )
+
+
+def _make_dingtalk_message() -> BotMessage:
+    return BotMessage(
+        platform="dingtalk",
+        message_id="msg-2",
+        user_id="user-2",
+        user_name="tester",
+        chat_id="dingtalk-chat",
+        chat_type=ChatType.GROUP,
+        content="/a 600519",
+        raw_data={
+            "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=abc123",
+        },
+    )
+
+
+def _make_telegram_message() -> BotMessage:
+    return BotMessage(
+        platform="telegram",
+        message_id="msg-3",
+        user_id="user-3",
+        user_name="tester",
+        chat_id="100200300",
+        chat_type=ChatType.PRIVATE,
+        content="/a 600519",
+        raw_data={"chat_id": "100200300"},
+    )
 
 
 class TestNotificationServiceSendToMethods(unittest.TestCase):
@@ -276,6 +330,252 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
         mock_custom.assert_not_called()
 
     @mock.patch("src.notification.get_config")
+    def test_feishu_context_response_strips_hidden_metadata_and_skips_static_webhook(
+        self,
+        mock_get_config: mock.MagicMock,
+    ):
+        cfg = _make_config(
+            feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test-token",
+            feishu_app_id="cli_test",
+            feishu_app_secret="app-secret",
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService(source_message=_make_feishu_message())
+        content = "[dsa-market-region]: # (cn)\n\n# 市场复盘\n\n正文"
+
+        with mock.patch.object(service, "_send_feishu_stream_reply", return_value=True) as mock_reply, \
+             mock.patch.object(service, "send_to_feishu", return_value=True) as mock_webhook:
+            result = service.send_with_results(content, route_type="report")
+
+        self.assertTrue(result.dispatched)
+        self.assertTrue(result.success)
+        self.assertEqual(result.status, "sent")
+        self.assertEqual([item.channel for item in result.channel_results], ["__context__"])
+        mock_reply.assert_called_once_with("chat-1", "# 市场复盘\n\n正文")
+        mock_webhook.assert_not_called()
+
+    @mock.patch("src.notification.get_config")
+    def test_send_feishu_stream_reply_strips_hidden_metadata_before_chunking(
+        self,
+        mock_get_config: mock.MagicMock,
+    ):
+        cfg = _make_config(
+            feishu_app_id="cli_test",
+            feishu_app_secret="app-secret",
+            feishu_max_bytes=10,
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+        reply_client = mock.MagicMock()
+        content = "[dsa-market-region]: # (cn)\n\n# 市场复盘\n\n正文"
+
+        with mock.patch("bot.platforms.feishu_stream.FEISHU_SDK_AVAILABLE", True), \
+             mock.patch("src.config.get_config", return_value=cfg), \
+             mock.patch("bot.platforms.feishu_stream.FeishuReplyClient", return_value=reply_client), \
+             mock.patch.object(service, "_send_feishu_stream_chunked", return_value=True) as mock_chunked:
+            result = service._send_feishu_stream_reply("chat-1", content)
+
+        self.assertTrue(result)
+        mock_chunked.assert_called_once_with(reply_client, "chat-1", "# 市场复盘\n\n正文", 10)
+        reply_client.send_to_chat.assert_not_called()
+
+    @mock.patch("src.notification.get_config")
+    def test_feishu_context_failure_does_not_fallback_to_static_webhook(self, mock_get_config: mock.MagicMock):
+        cfg = _make_config(
+            feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test-token",
+            feishu_app_id="cli_test",
+            feishu_app_secret="app-secret",
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService(source_message=_make_feishu_message())
+
+        with mock.patch.object(service, "_send_feishu_stream_reply", return_value=False), \
+             mock.patch.object(service, "send_to_feishu", return_value=True) as mock_webhook:
+            result = service.send_with_results("content", route_type="report")
+
+        self.assertTrue(result.dispatched)
+        self.assertFalse(result.success)
+        self.assertEqual(result.status, "all_failed")
+        self.assertEqual([item.channel for item in result.channel_results], ["__context__"])
+        mock_webhook.assert_not_called()
+
+    @mock.patch("src.notification.get_config")
+    def test_dingtalk_context_response_skips_static_webhook(self, mock_get_config: mock.MagicMock):
+        cfg = _make_config(
+            feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test-token",
+            dingtalk_app_key="dingtalk-key",
+            dingtalk_app_secret="dingtalk-secret",
+            wechat_webhook_url="https://wechat.example/hook",
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService(source_message=_make_dingtalk_message())
+
+        with mock.patch.object(service, "_send_dingtalk_chunked", return_value=True) as mock_dingtalk, \
+             mock.patch.object(service, "send_to_wechat", return_value=True) as mock_wechat:
+            result = service.send_with_results("content", route_type="report")
+
+        self.assertTrue(result.dispatched)
+        self.assertTrue(result.success)
+        self.assertEqual([item.channel for item in result.channel_results], ["__context__"])
+        mock_dingtalk.assert_called_once_with("https://oapi.dingtalk.com/robot/sendBySession?session=abc123", "content", max_bytes=20000)
+        mock_wechat.assert_not_called()
+
+    @mock.patch("src.notification.get_config")
+    def test_telegram_context_response_skips_static_webhook(self, mock_get_config: mock.MagicMock):
+        cfg = _make_config(
+            telegram_bot_token="TOKEN",
+            telegram_chat_id="123456",
+            wechat_webhook_url="https://wechat.example/hook",
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService(source_message=_make_telegram_message())
+
+        with mock.patch.object(service, "send_to_telegram", return_value=True) as mock_telegram, \
+             mock.patch.object(service, "send_to_wechat", return_value=True) as mock_wechat:
+            result = service.send_with_results("content", route_type="report")
+
+        self.assertTrue(result.dispatched)
+        self.assertTrue(result.success)
+        self.assertEqual([item.channel for item in result.channel_results], ["__context__"])
+        mock_telegram.assert_called_once_with("content", chat_id="100200300")
+        mock_wechat.assert_not_called()
+
+    @mock.patch("src.notification.get_config")
+    def test_feishu_webhook_still_sends_without_source_context(self, mock_get_config: mock.MagicMock):
+        cfg = _make_config(
+            feishu_webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/test-token",
+            feishu_app_id="cli_test",
+            feishu_app_secret="app-secret",
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+
+        with mock.patch.object(service, "send_to_feishu", return_value=True) as mock_webhook:
+            result = service.send_with_results("content", route_type="report")
+
+        self.assertTrue(result.dispatched)
+        self.assertTrue(result.success)
+        self.assertEqual([item.channel for item in result.channel_results], ["feishu"])
+        mock_webhook.assert_called_once_with("content")
+
+    @mock.patch("src.notification.get_config")
+    def test_feishu_send_as_file_route_report_calls_send_feishu_file(self, mock_get_config):
+        """When FEISHU_SEND_AS_FILE=true and route_type=report, use file sending."""
+        cfg = _make_config(
+            feishu_webhook_url="https://feishu.example/hook",
+            feishu_send_as_file=True,
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+        with mock.patch.object(service, "send_feishu_file", return_value=True) as mock_file, \
+             mock.patch.object(service, "save_report_to_file", return_value="/tmp/report.md") as mock_save:
+            result = service.send_with_results("report content", route_type="report")
+        self.assertTrue(result.success)
+        mock_file.assert_called_once()
+        mock_save.assert_called_once_with("report content", filename=mock.ANY)
+
+    @mock.patch("src.notification.get_config")
+    def test_feishu_send_as_file_route_report_strips_hidden_metadata_before_save(self, mock_get_config):
+        cfg = _make_config(
+            feishu_webhook_url="https://feishu.example/hook",
+            feishu_send_as_file=True,
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+        content = "[dsa-market-region]: # (cn)\n\n# 市场复盘\n\n正文"
+
+        with mock.patch.object(service, "send_feishu_file", return_value=True), \
+             mock.patch.object(service, "save_report_to_file", return_value="/tmp/report.md") as mock_save:
+            result = service.send_with_results(content, route_type="report")
+
+        self.assertTrue(result.success)
+        saved_content = mock_save.call_args.args[0]
+        self.assertNotIn("[dsa-market-region]", saved_content)
+        self.assertIn("# 市场复盘", saved_content)
+
+    @mock.patch("src.notification.get_config")
+    def test_feishu_send_as_file_route_alert_calls_send_to_feishu(self, mock_get_config):
+        """When FEISHU_SEND_AS_FILE=true but route_type=alert, use text sending."""
+        cfg = _make_config(
+            feishu_webhook_url="https://feishu.example/hook",
+            feishu_send_as_file=True,
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+        with mock.patch.object(service, "send_to_feishu", return_value=True) as mock_text, \
+             mock.patch.object(service, "save_report_to_file") as mock_save:
+            result = service.send_with_results("alert content", route_type="alert")
+        self.assertTrue(result.success)
+        mock_text.assert_called_once_with("alert content")
+        mock_save.assert_not_called()
+
+    @mock.patch("src.notification.get_config")
+    def test_feishu_send_as_file_route_none_uses_text(self, mock_get_config):
+        """When FEISHU_SEND_AS_FILE=true and route_type=None, use text (not file)."""
+        cfg = _make_config(
+            feishu_webhook_url="https://feishu.example/hook",
+            feishu_send_as_file=True,
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+        with mock.patch.object(service, "send_to_feishu", return_value=True) as mock_text, \
+             mock.patch.object(service, "save_report_to_file") as mock_save:
+            result = service.send_with_results("report content")
+        self.assertTrue(result.success)
+        mock_text.assert_called_once_with("report content")
+        mock_save.assert_not_called()
+
+    @mock.patch("src.notification.get_config")
+    def test_feishu_send_as_file_false_uses_text_even_for_report(self, mock_get_config):
+        """When FEISHU_SEND_AS_FILE=false (default), report still uses text."""
+        cfg = _make_config(
+            feishu_webhook_url="https://feishu.example/hook",
+            feishu_send_as_file=False,
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+        with mock.patch.object(service, "send_to_feishu", return_value=True) as mock_text, \
+             mock.patch.object(service, "save_report_to_file") as mock_save:
+            result = service.send_with_results("report content", route_type="report")
+        self.assertTrue(result.success)
+        mock_text.assert_called_once_with("report content")
+        mock_save.assert_not_called()
+
+    @mock.patch("src.notification.get_config")
+    def test_feishu_send_as_file_alert_does_not_leak_into_other_channels(self, mock_get_config):
+        """FEISHU_SEND_AS_FILE only affects Feishu, not other channels."""
+        cfg = _make_config(
+            feishu_webhook_url="https://feishu.example/hook",
+            custom_webhook_urls=["https://example.com/hook"],
+            feishu_send_as_file=True,
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+        with mock.patch.object(service, "send_feishu_file", return_value=True) as mock_file, \
+             mock.patch.object(service, "send_to_custom", return_value=True) as mock_custom, \
+             mock.patch.object(service, "save_report_to_file", return_value="/tmp/report.md"):
+            result = service.send_with_results("content", route_type="report")
+        self.assertTrue(result.success)
+        mock_file.assert_called_once()
+        mock_custom.assert_called_once_with("content")
+
+    @mock.patch("src.notification.get_config")
+    def test_feishu_send_as_file_system_error_uses_text(self, mock_get_config):
+        """FEISHU_SEND_AS_FILE does not activate for system_error routes."""
+        cfg = _make_config(
+            feishu_webhook_url="https://feishu.example/hook",
+            feishu_send_as_file=True,
+        )
+        mock_get_config.return_value = cfg
+        service = NotificationService()
+        with mock.patch.object(service, "send_to_feishu", return_value=True) as mock_text, \
+             mock.patch.object(service, "save_report_to_file") as mock_save:
+            result = service.send_with_results("error", route_type="system_error")
+        self.assertTrue(result.success)
+        mock_text.assert_called_once_with("error")
+        mock_save.assert_not_called()
+
+    @mock.patch("src.notification.get_config")
     def test_send_dedup_suppresses_static_channels_after_success(self, mock_get_config: mock.MagicMock):
         cfg = _make_config(
             custom_webhook_urls=["https://example.com/webhook"],
@@ -386,8 +686,14 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
         mock_post.assert_called_once()
         
     @mock.patch("src.notification.get_config")
+    @mock.patch("src.notification_sender.discord_sender.time.sleep", return_value=None)
     @mock.patch("requests.post")
-    def test_send_to_discord_via_notification_service_with_bot_requires_chunking(self, mock_post: mock.MagicMock, mock_get_config: mock.MagicMock):
+    def test_send_to_discord_via_notification_service_with_bot_requires_chunking(
+        self,
+        mock_post: mock.MagicMock,
+        _mock_sleep: mock.MagicMock,
+        mock_get_config: mock.MagicMock,
+    ):
         cfg = _make_config(
             discord_bot_token="TOKEN",
             discord_main_channel_id="123",
@@ -407,6 +713,144 @@ class TestNotificationServiceSendToMethods(unittest.TestCase):
 
 class TestNotificationServiceReportGeneration(unittest.TestCase):
     """报告生成与选路相关测试。"""
+
+    @staticmethod
+    def _source_result(
+        code: str,
+        name: str,
+        score: int,
+        data_sources: Optional[str],
+    ) -> AnalysisResult:
+        result = AnalysisResult(
+            code=code,
+            name=name,
+            sentiment_score=score,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            analysis_summary=f"{name} summary",
+            report_language="zh",
+            data_sources=data_sources or "",
+        )
+        if data_sources is None:
+            setattr(result, "data_sources", None)
+        return result
+
+    @mock.patch("src.notification.get_config")
+    def test_market_snapshot_source_names_in_report_renderers(self, mock_get_config):
+        """Known sources without Korean names must not abort report generation."""
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        renderers = {
+            "daily": lambda result: service.generate_daily_report([result]),
+            "dashboard": lambda result: service.generate_dashboard_report([result]),
+            "single_stock": service.generate_single_stock_report,
+        }
+        for source, names in service._SOURCE_DISPLAY_NAMES.items():
+            for language, expected in (("zh", names["zh"]), ("en", names["en"]), ("ko", names["en"])):
+                result = self._source_result("AAPL", "Apple", 50, source)
+                result.report_language = language
+                result.market_snapshot = {"price": 100, "source": source}
+                for renderer, render in renderers.items():
+                    with self.subTest(source=source, language=language, renderer=renderer):
+                        self.assertIn(f"| {expected} |", render(result))
+
+    @mock.patch("src.notification.get_config")
+    def test_market_snapshot_unknown_source_is_preserved(self, mock_get_config):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        for source, expected in (("custom_source", "custom_source"), (None, "N/A")):
+            result = self._source_result("AAPL", "Apple", 50, source)
+            result.report_language = "ko"
+            result.market_snapshot = {"price": 100, "source": source}
+            with self.subTest(source=source):
+                self.assertIn(f"| {expected} |", service.generate_single_stock_report(result))
+
+    def test_signal_metadata_uses_resolved_eight_state_action(self):
+        service = NotificationService()
+        cases = [
+            ("avoid", "Avoid", 90, ("Avoid", "🟡", "hold")),
+            ("add", "Add", 50, ("Add", "🟢", "buy")),
+            ("alert", "Alert", 85, ("Alert", "🔴", "sell")),
+        ]
+
+        for action, action_label, score, expected in cases:
+            with self.subTest(action=action):
+                result = AnalysisResult(
+                    code="AAPL",
+                    name="Apple",
+                    sentiment_score=score,
+                    trend_prediction="Neutral",
+                    operation_advice="Hold",
+                    report_language="en",
+                    action=action,
+                    action_label=action_label,
+                )
+
+                self.assertEqual(service._get_signal_level(result), expected)
+
+    def test_build_stock_summary_uses_resolved_eight_state_action(self):
+        summary = NotificationBuilder.build_stock_summary(
+            [
+                AnalysisResult(
+                    code="AVOID",
+                    name="Avoid Corp",
+                    sentiment_score=90,
+                    trend_prediction="Neutral",
+                    operation_advice="Avoid",
+                    report_language="en",
+                    action="avoid",
+                    action_label="Avoid",
+                ),
+                AnalysisResult(
+                    code="ALERT",
+                    name="Alert Corp",
+                    sentiment_score=85,
+                    trend_prediction="Neutral",
+                    operation_advice="Alert",
+                    report_language="en",
+                    action="alert",
+                    action_label="Alert",
+                ),
+                AnalysisResult(
+                    code="ADD",
+                    name="Add Corp",
+                    sentiment_score=50,
+                    trend_prediction="Neutral",
+                    operation_advice="Add",
+                    report_language="en",
+                    action="add",
+                    action_label="Add",
+                ),
+            ]
+        )
+
+        self.assertIn("🟡 Avoid Corp(AVOID): Avoid | Score 90", summary)
+        self.assertIn("🔴 Alert Corp(ALERT): Alert | Score 85", summary)
+        self.assertIn("🟢 Add Corp(ADD): Add | Score 50", summary)
+        self.assertNotIn("Buy | Score 50", summary)
+        self.assertNotIn("Strong Buy", summary)
+
+    @mock.patch("src.notification.get_config")
+    def test_report_rows_and_summary_use_same_score_aligned_action(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="AAPL",
+            name="Apple",
+            sentiment_score=72,
+            trend_prediction="Bullish",
+            operation_advice="Hold",
+            decision_type="hold",
+            report_language="en",
+        )
+
+        out = service.generate_brief_report([result], report_date="2026-07-11")
+
+        self.assertIn("🟢1 🟡0 🔴0", out)
+        self.assertIn("Buy | Score 72", out)
+        self.assertNotIn("Hold | Score 72", out)
 
     @mock.patch("src.notification.get_config")
     def test_generate_aggregate_report_routes_by_report_type(self, mock_get_config: mock.MagicMock):
@@ -431,6 +875,200 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
 
         self.assertEqual(mock_dashboard.call_count, 3)
         mock_brief.assert_called_once()
+
+    @mock.patch("src.notification.get_config")
+    def test_dashboard_sources_are_isolated_in_builtin_and_template_renderers(
+        self, mock_get_config: mock.MagicMock
+    ):
+        alpha = self._source_result("AAA", "Alpha", 80, "agent:a,daily:AlphaFetcher")
+        empty = self._source_result("NONE", "NoSource", 70, None)
+        beta = self._source_result("BBB", "Beta", 60, "agent:b,daily:BetaFetcher")
+
+        for renderer_enabled in (False, True):
+            with self.subTest(renderer_enabled=renderer_enabled):
+                mock_get_config.return_value = _make_config(
+                    report_renderer_enabled=renderer_enabled
+                )
+                service = NotificationService()
+                out = service.generate_dashboard_report(
+                    [beta, empty, alpha], report_date="2026-08-27"
+                )
+
+                alpha_start = out.index("Alpha (AAA)")
+                empty_start = out.index("NoSource (NONE)")
+                beta_start = out.index("Beta (BBB)")
+                alpha_block = out[alpha_start:empty_start]
+                empty_block = out[empty_start:beta_start]
+                beta_block = out[beta_start:]
+
+                self.assertIn("agent:a,daily:AlphaFetcher", alpha_block)
+                self.assertNotIn("daily:BetaFetcher", alpha_block)
+                self.assertNotIn("数据来源", empty_block)
+                self.assertIn("agent:b,daily:BetaFetcher", beta_block)
+                self.assertNotIn("daily:AlphaFetcher", beta_block)
+                self.assertEqual(out.count("agent:a,daily:AlphaFetcher"), 1)
+                self.assertEqual(out.count("agent:b,daily:BetaFetcher"), 1)
+                if not renderer_enabled:
+                    self.assertIn(
+                        "agent:a,daily:AlphaFetcher*\n\n---",
+                        alpha_block,
+                    )
+
+    @mock.patch("src.notification.get_config")
+    def test_brief_sources_are_isolated_in_builtin_and_template_renderers(
+        self, mock_get_config: mock.MagicMock
+    ):
+        alpha = self._source_result("AAA", "Alpha", 80, "daily:AlphaFetcher")
+        empty = self._source_result("NONE", "NoSource", 70, "")
+        beta = self._source_result("BBB", "Beta", 60, "daily:BetaFetcher")
+
+        for renderer_enabled in (False, True):
+            with self.subTest(renderer_enabled=renderer_enabled):
+                mock_get_config.return_value = _make_config(
+                    report_renderer_enabled=renderer_enabled
+                )
+                service = NotificationService()
+                out = service.generate_brief_report(
+                    [beta, empty, alpha], report_date="2026-08-27"
+                )
+
+                alpha_start = out.index("**Alpha(AAA)**")
+                empty_start = out.index("**NoSource(NONE)**")
+                beta_start = out.index("**Beta(BBB)**")
+                alpha_block = out[alpha_start:empty_start]
+                empty_block = out[empty_start:beta_start]
+                beta_block = out[beta_start:]
+
+                self.assertIn("daily:AlphaFetcher", alpha_block)
+                self.assertNotIn("daily:BetaFetcher", alpha_block)
+                self.assertNotIn("数据来源", empty_block)
+                self.assertIn("daily:BetaFetcher", beta_block)
+                self.assertNotIn("daily:AlphaFetcher", beta_block)
+                self.assertEqual(out.count("daily:AlphaFetcher"), 1)
+                self.assertEqual(out.count("daily:BetaFetcher"), 1)
+
+    @mock.patch("src.notification.get_config")
+    def test_dashboard_summary_only_keeps_sources_without_restoring_details(
+        self, mock_get_config: mock.MagicMock
+    ):
+        result = self._source_result("AAA", "Alpha", 80, "daily:AlphaFetcher")
+        result.dashboard = {
+            "core_conclusion": {"one_sentence": "summary-only conclusion"},
+            "battle_plan": {"entry_plan": "detail-only plan"},
+        }
+
+        for renderer_enabled in (False, True):
+            with self.subTest(renderer_enabled=renderer_enabled):
+                mock_get_config.return_value = _make_config(
+                    report_renderer_enabled=renderer_enabled
+                )
+                service = NotificationService()
+                service._report_summary_only = True
+                out = service.generate_dashboard_report(
+                    [result], report_date="2026-08-27"
+                )
+
+                self.assertEqual(out.count("daily:AlphaFetcher"), 1)
+                self.assertNotIn("核心结论", out)
+                self.assertNotIn("detail-only plan", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_empty_template_output_falls_back_to_source_aware_reports(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=True)
+        result = self._source_result("AAA", "Alpha", 80, "daily:AlphaFetcher")
+        service = NotificationService()
+
+        with mock.patch("src.services.report_renderer.render", return_value=None) as render:
+            dashboard = service.generate_dashboard_report(
+                [result], report_date="2026-08-27"
+            )
+            brief = service.generate_brief_report([result], report_date="2026-08-27")
+
+        self.assertEqual(render.call_count, 2)
+        self.assertEqual(dashboard.count("daily:AlphaFetcher"), 1)
+        self.assertEqual(brief.count("daily:AlphaFetcher"), 1)
+        self.assertIn("*📋 数据来源：daily:AlphaFetcher*", dashboard)
+        self.assertIn("*📋 数据来源：daily:AlphaFetcher*", brief)
+
+    @mock.patch("src.notification.get_config")
+    def test_source_labels_render_in_all_supported_languages(
+        self, mock_get_config: mock.MagicMock
+    ):
+        labels_by_language = {
+            "zh": "数据来源",
+            "en": "Data Sources",
+            "ko": "데이터 출처",
+        }
+        for language, expected_label in labels_by_language.items():
+            for renderer_enabled in (False, True):
+                for report_type in ("simple", "brief"):
+                    with self.subTest(
+                        language=language,
+                        renderer_enabled=renderer_enabled,
+                        report_type=report_type,
+                    ):
+                        mock_get_config.return_value = _make_config(
+                            report_renderer_enabled=renderer_enabled
+                        )
+                        service = NotificationService()
+                        result = self._source_result(
+                            "AAA", "Alpha", 80, "daily:AlphaFetcher"
+                        )
+                        result.report_language = language
+
+                        out = service.generate_aggregate_report(
+                            [result], report_type, report_date="2026-08-27"
+                        )
+
+                        self.assertIn(
+                            f"*📋 {expected_label}：daily:AlphaFetcher*",
+                            out,
+                        )
+
+    @mock.patch("src.notification.get_config")
+    def test_reports_omit_source_label_when_data_sources_are_missing(
+        self, mock_get_config: mock.MagicMock
+    ):
+        for data_sources in (None, "", "   "):
+            for renderer_enabled in (False, True):
+                for report_type in ("simple", "brief"):
+                    with self.subTest(
+                        data_sources=data_sources,
+                        renderer_enabled=renderer_enabled,
+                        report_type=report_type,
+                    ):
+                        mock_get_config.return_value = _make_config(
+                            report_renderer_enabled=renderer_enabled
+                        )
+                        service = NotificationService()
+                        result = self._source_result(
+                            "AAA", "Alpha", 80, data_sources
+                        )
+
+                        out = service.generate_aggregate_report(
+                            [result], report_type, report_date="2026-08-27"
+                        )
+
+                        self.assertNotIn("数据来源", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_generate_daily_report_keeps_existing_source_line(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = self._source_result(
+            "AAA", "Alpha", 80, "agent:a,daily:AlphaFetcher"
+        )
+
+        out = service.generate_daily_report([result], report_date="2026-08-27")
+
+        self.assertEqual(
+            out.count("*📋 数据来源：agent:a,daily:AlphaFetcher*"),
+            1,
+        )
 
     @mock.patch("src.notification.get_config")
     def test_generate_single_stock_report_keeps_legacy_simple_format(self, mock_get_config: mock.MagicMock):
@@ -487,6 +1125,318 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
         out = service.generate_dashboard_report([result], report_date="2026-02-01")
 
         self.assertIn("*分析模型：gemini/gemini-2.5-flash*", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_generate_dashboard_report_shows_phase_decision_in_default_renderer(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="等待确认",
+            dashboard={
+                "core_conclusion": {"one_sentence": "等待确认"},
+                "phase_decision": {
+                    "action_window": "盘中跟踪",
+                    "immediate_action": "等待确认",
+                    "watch_conditions": ["放量突破"],
+                    "next_check_time": "14:30",
+                    "confidence_reason": "数据质量可用",
+                    "data_limitations": ["quote: stale"],
+                },
+            },
+        )
+
+        out = service.generate_dashboard_report([result], report_date="2026-02-01")
+
+        self.assertIn("盘中决策护栏", out)
+        self.assertIn("盘中跟踪", out)
+        self.assertIn("等待确认", out)
+        self.assertIn("放量突破", out)
+        self.assertIn("quote: stale", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_generate_dashboard_report_skips_context_only_phase_decision_default_renderer(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="等待确认",
+            dashboard={
+                "core_conclusion": {"one_sentence": "等待确认"},
+                "phase_decision": {
+                    "phase_context": {"phase": "intraday", "market": "cn"},
+                    "watch_conditions": [],
+                    "data_limitations": [],
+                },
+            },
+        )
+
+        out = service.generate_dashboard_report([result], report_date="2026-02-01")
+
+        self.assertNotIn("盘中决策护栏", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_generate_dashboard_report_omits_decision_signal_excerpt_fallback(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = _attach_decision_signal_summary(AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        ))
+
+        out = service.generate_dashboard_report([result], report_date="2026-02-01")
+
+        self.assertNotIn("AI 决策信号", out)
+        self.assertNotIn("理由: 技术面走弱", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_generate_daily_report_omits_decision_signal_excerpt_fallback(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        result = _attach_decision_signal_summary(AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        ))
+
+        for summary_only in (True, False):
+            service = NotificationService()
+            service._report_summary_only = summary_only
+            out = service.generate_daily_report([result], report_date="2026-02-01")
+            self.assertNotIn("AI 决策信号", out)
+            self.assertNotIn("理由: 技术面走弱", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_generate_wechat_dashboard_omits_decision_signal_excerpt_fallback(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        result = _attach_decision_signal_summary(AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        ))
+
+        for summary_only in (True, False):
+            service = NotificationService()
+            service._report_summary_only = summary_only
+            out = service.generate_wechat_dashboard([result])
+            self.assertNotIn("AI 决策信号", out)
+            self.assertNotIn("理由: 技术面走弱", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_strategy_synthesis_legacy_shapes_are_safe_in_fallback_reports(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+
+        for malformed in ("bad-shape", ["bad-shape"], 42, True):
+            result = AnalysisResult(
+                code="600519",
+                name="贵州茅台",
+                sentiment_score=50,
+                trend_prediction="震荡",
+                operation_advice="观望",
+                report_language="zh",
+                dashboard={
+                    "core_conclusion": {"one_sentence": "测试"},
+                    "intelligence": {},
+                    "battle_plan": {},
+                    "strategy_synthesis": malformed,
+                },
+            )
+
+            markdown = service.generate_dashboard_report([result], report_date="2026-07-19")
+            wechat = service.generate_wechat_dashboard([result])
+
+            self.assertNotIn("多策略综合", markdown)
+            self.assertNotIn("多策略综合", wechat)
+
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=50,
+            trend_prediction="震荡",
+            operation_advice="观望",
+            report_language="zh",
+            dashboard={
+                "core_conclusion": {"one_sentence": "测试"},
+                "intelligence": {},
+                "battle_plan": {},
+                "strategy_synthesis": {
+                    "final_signal": "hold",
+                    "consensus_level": "insufficient",
+                    "conflict_severity": "none",
+                    "conflict_count": 0,
+                    "supporting_skills": "bad-shape",
+                    "opposing_skills": ["bad-shape"],
+                    "conflicts": "bad-shape",
+                    "summary_params": {"invalid_opinion_count": "3"},
+                },
+            },
+        )
+
+        markdown = service.generate_dashboard_report([result], report_date="2026-07-19")
+        wechat = service.generate_wechat_dashboard([result])
+
+        self.assertIn("另有 3 个策略解析失败", markdown)
+        self.assertIn("另有 3 个策略解析失败", wechat)
+
+    @mock.patch("src.notification.get_config")
+    def test_generate_wechat_summary_omits_decision_signal_excerpt(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = _attach_decision_signal_summary(AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        ))
+
+        out = service.generate_wechat_summary([result])
+
+        self.assertNotIn("AI 决策信号", out)
+        self.assertNotIn("动作: 卖出", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_generate_dashboard_report_omits_decision_signal_excerpt_with_renderer(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=True)
+        service = NotificationService()
+        result = _attach_decision_signal_summary(AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        ))
+
+        out = service.generate_dashboard_report([result], report_date="2026-02-01")
+
+        self.assertNotIn("AI 决策信号", out)
+        self.assertNotIn("理由: 技术面走弱", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_aggregate_reports_show_compact_market_status_only(self, mock_get_config: mock.MagicMock):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        )
+        result.market_phase_summary = {
+            "phase": "intraday",
+            "market": "cn",
+            "trigger_source": "portfolio",
+            "is_partial_bar": True,
+        }
+        result.analysis_context_pack_overview = {
+            "data_quality": {
+                "level": "limited",
+                "limitations": ["quote: stale", "news: missing", "portfolio_context: hidden"],
+            }
+        }
+        result.raw_response = "raw context pack and prompt should not appear"
+
+        out = service.generate_brief_report([result], report_date="2026-02-01")
+
+        self.assertIn("市场状态：A股 · 盘中", out)
+        self.assertNotIn("阶段：intraday", out)
+        self.assertNotIn("触发来源：portfolio", out)
+        self.assertNotIn("盘中数据提示", out)
+        self.assertNotIn("数据质量: limited", out)
+        self.assertNotIn("限制: quote: stale", out)
+        self.assertNotIn("限制: news: missing", out)
+        self.assertNotIn("portfolio_context: hidden", out)
+        self.assertNotIn("raw context pack", out)
+        self.assertNotIn("prompt", out.lower())
+
+    @mock.patch("src.notification.get_config")
+    def test_template_dashboard_report_uses_single_market_status_line(self, mock_get_config: mock.MagicMock):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=True)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        )
+        result.market_phase_summary = {
+            "phase": "postmarket",
+            "market": "cn",
+            "trigger_source": "cli",
+        }
+        result.analysis_context_pack_overview = {
+            "data_quality": {
+                "level": "good",
+                "limitations": ["technical: partial"],
+            }
+        }
+
+        out = service.generate_dashboard_report([result], report_date="2026-02-01")
+
+        self.assertIn("市场状态：A股 · 盘后", out)
+        self.assertEqual(out.count("市场状态："), 1)
+        self.assertNotIn("阶段：postmarket", out)
+        self.assertNotIn("触发来源：cli", out)
+        self.assertNotIn("数据质量: good", out)
+        self.assertNotIn("technical: partial", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_generated_reports_skip_phase_pack_excerpt_when_summary_missing(self, mock_get_config: mock.MagicMock):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        )
+
+        out = service.generate_brief_report([result], report_date="2026-02-01")
+
+        self.assertNotIn("摘要来源", out)
+        self.assertNotIn("评估器快照", out)
 
     @mock.patch("src.notification.get_config")
     def test_generate_dashboard_report_collapses_unavailable_chip_structure(self, mock_get_config: mock.MagicMock):
@@ -614,7 +1564,7 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
         self.assertNotIn("消息面", out)
 
     @mock.patch("src.notification.get_config")
-    def test_generate_single_stock_report_localizes_english_fallback(self, mock_get_config: mock.MagicMock):
+    def test_generate_single_stock_report_aligns_english_fallback_with_score(self, mock_get_config: mock.MagicMock):
         mock_get_config.return_value = _make_config(report_renderer_enabled=False, report_language="en")
         service = NotificationService()
         result = AnalysisResult(
@@ -641,7 +1591,93 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
 
         self.assertIn("Core Conclusion", out)
         self.assertIn("Action Levels", out)
-        self.assertIn("Hold", out)
+        self.assertIn("Buy", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_single_stock_share_image_reads_trend_from_generated_report(self, mock_get_config: mock.MagicMock):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="回调到支撑区可分批关注。",
+            dashboard={
+                "core_conclusion": {"one_sentence": "回调到支撑区可分批关注。"},
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "1420-1450",
+                        "stop_loss": "1350",
+                        "take_profit": "1580",
+                    }
+                },
+            },
+        )
+
+        markdown = service.generate_single_stock_report(result)
+        html = build_share_image_html(markdown, generated_on=date(2026, 7, 31))
+
+        self.assertIn('class="signal-trend positive"', html)
+        self.assertIn(">看多<", html)
+        self.assertIn("个股决策卡", html)
+
+    @mock.patch("src.notification.get_config")
+    def test_dashboard_share_image_reads_chinese_volume_line_from_generated_report(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健持有。",
+            dashboard={
+                "core_conclusion": {"one_sentence": "稳健持有。"},
+                "data_perspective": {
+                    "trend_status": {
+                        "ma_alignment": "多头排列",
+                        "is_bullish": True,
+                        "trend_score": 78,
+                    },
+                    "price_position": {
+                        "current_price": "1450",
+                        "ma5": "1442",
+                        "ma10": "1430",
+                        "ma20": "1408",
+                        "bias_ma5": "0.55",
+                        "bias_status": "偏强",
+                        "support_level": "1420",
+                        "resistance_level": "1490",
+                    },
+                    "volume_analysis": {
+                        "volume_ratio": "1.35",
+                        "volume_status": "放量",
+                        "turnover_rate": "0.82",
+                        "volume_meaning": "量能配合上攻",
+                    },
+                },
+                "battle_plan": {
+                    "sniper_points": {
+                        "ideal_buy": "1420-1450",
+                        "stop_loss": "1350",
+                        "take_profit": "1580",
+                    }
+                },
+            },
+        )
+
+        markdown = service.generate_dashboard_report([result], report_date="2026-07-31")
+        html = build_share_image_html(markdown, generated_on=date(2026, 7, 31))
+
+        self.assertIn("技术参考", html)
+        self.assertIn(">量能<", html)
+        self.assertIn("1.35", html)
+        self.assertIn("0.82%", html)
 
     def _make_fundamental_context(self) -> dict:
         return {
@@ -691,6 +1727,15 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
                     ],
                 },
             },
+            "concept_boards": {
+                "status": "ok",
+                "data": {
+                    "top": [
+                        {"name": "MSCI中国", "change_pct": 1.23},
+                    ],
+                    "bottom": [],
+                },
+            },
             "belong_boards": [
                 {"name": "白酒", "code": "BK0596", "type": "行业"},
                 {"name": "MSCI中国", "code": "BK0805", "type": "概念"},
@@ -727,12 +1772,49 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
         self.assertIn("30.8760 元", out)
         self.assertIn("1.85%", out)
         self.assertIn("2024-06-26", out)
-        # 关联板块（白酒带 sector 信号；MSCI中国 不在榜单 -> "--"）
+        # 关联板块（白酒带行业信号；MSCI中国 带概念信号）
         self.assertIn("关联板块", out)
         self.assertIn("白酒", out)
         self.assertIn("领涨", out)
         self.assertIn("+3.42%", out)
         self.assertIn("MSCI中国", out)
+        self.assertIn("- 白酒 (行业板块 领涨 +3.42%)", out)
+        self.assertIn("- MSCI中国 (概念板块 领涨 +1.23%)", out)
+        self.assertIn("+1.23%", out)
+        self.assertNotIn("| 板块 | 类型 | 板块表现 | 板块涨跌幅 |", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_related_boards_uses_concept_rankings_for_concept_boards(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        )
+        result.fundamental_context = {
+            "boards": {"status": "ok", "data": {
+                "top": [{"name": "白酒", "change_pct": 2.31}],
+                "bottom": [],
+            }},
+            "concept_boards": {"status": "ok", "data": {
+                "top": [],
+                "bottom": [{"name": "白酒", "change_pct": -3.2}],
+            }},
+            "belong_boards": [{"name": "白酒", "type": "概念"}],
+        }
+
+        out = service.generate_single_stock_report(result)
+
+        self.assertIn("关联板块", out)
+        self.assertIn("- 白酒 (概念板块 领跌 -3.20%)", out)
+        self.assertNotIn("| 白酒 | 概念 |", out)
+        self.assertNotIn("+2.31%", out)
 
     @mock.patch("src.notification.get_config")
     def test_generate_single_stock_report_skips_fundamental_blocks_when_missing(
@@ -884,19 +1966,54 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
         out = service.generate_single_stock_report(result)
 
         self.assertIn("关联板块", out)
+        self.assertIn("Technology / Consumer Electronics", out)
         self.assertIn("Technology", out)
         self.assertIn("Consumer Electronics", out)
         # When no sector ranking data is available, drop the 4-col layout.
         self.assertNotIn("板块表现", out)
         self.assertNotIn("板块涨跌幅", out)
-        # And no leftover "--" cells either.
+        # And no table/type noise either.
+        self.assertNotIn("| 板块 | 类型 |", out)
         self.assertNotIn("| -- | -- |", out)
 
     @mock.patch("src.notification.get_config")
-    def test_related_boards_keeps_signal_columns_when_any_board_has_data(
+    def test_related_boards_without_type_infers_concepts_and_keeps_unknowns(
         self, mock_get_config: mock.MagicMock
     ):
-        """When at least one belong_board lines up with a sector ranking, keep 4-col layout."""
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        )
+        result.fundamental_context = {
+            "earnings": {"status": "ok", "data": {}},
+            "growth": {"status": "ok", "data": {}},
+            "belong_boards": [
+                {"name": "白酒Ⅲ"},
+                {"name": "白酒Ⅱ"},
+                {"name": "食品饮料"},
+                {"name": "贵州板块"},
+                {"name": "酿酒概念"},
+            ],
+        }
+
+        out = service.generate_single_stock_report(result)
+
+        self.assertIn("关联板块", out)
+        self.assertIn("白酒Ⅲ / 白酒Ⅱ / 食品饮料 / 贵州板块 / 酿酒概念", out)
+        self.assertNotIn("| 板块 | 类型 |", out)
+        self.assertNotIn("| 白酒Ⅲ | N/A |", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_related_boards_renders_each_board_signal_without_placeholder(
+        self, mock_get_config: mock.MagicMock
+    ):
+        """Rows without a matching change_pct stay as plain board entries."""
         mock_get_config.return_value = _make_config(report_renderer_enabled=False)
         service = NotificationService()
         result = AnalysisResult(
@@ -922,12 +2039,49 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
 
         out = service.generate_single_stock_report(result)
 
-        self.assertIn("板块表现", out)
-        self.assertIn("板块涨跌幅", out)
+        self.assertNotIn("板块表现", out)
+        self.assertNotIn("板块涨跌幅", out)
         self.assertIn("领涨", out)
         self.assertIn("+3.42%", out)
-        # MSCI中国 falls back to "--" — that's expected for the row without rank data.
+        self.assertIn("- 白酒 (行业板块 领涨 +3.42%)", out)
         self.assertIn("MSCI中国", out)
+        self.assertIn("- MSCI中国", out)
+        self.assertNotIn("- MSCI中国 (", out)
+        self.assertNotIn("| MSCI中国 | 概念 | -- | -- |", out)
+
+    @mock.patch("src.notification.get_config")
+    def test_related_boards_ignores_matching_signal_without_change_pct(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=72,
+            trend_prediction="看多",
+            operation_advice="持有",
+            analysis_summary="稳健",
+        )
+        result.fundamental_context = {
+            "earnings": {"status": "ok", "data": {}},
+            "growth": {"status": "ok", "data": {}},
+            "boards": {"status": "ok", "data": {
+                "top": [{"name": "白酒"}],
+                "bottom": [],
+            }},
+            "belong_boards": [
+                {"name": "白酒", "code": "BK0596", "type": "行业"},
+            ],
+        }
+
+        out = service.generate_single_stock_report(result)
+
+        self.assertIn("关联板块", out)
+        self.assertIn("白酒", out)
+        self.assertNotIn("| 白酒 | 行业 |", out)
+        self.assertNotIn("领涨", out)
+        self.assertNotIn("板块涨跌幅", out)
 
     @mock.patch("src.notification.get_config")
     def test_generate_single_stock_report_uses_currency_for_hk(
@@ -1108,6 +2262,92 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
 
     @mock.patch("src.notification.get_config")
     @mock.patch("smtplib.SMTP_SSL")
+    def test_send_to_email_via_notification_service_strips_hidden_market_metadata(
+        self, mock_smtp_ssl: mock.MagicMock, mock_get_config: mock.MagicMock
+    ):
+        cfg = _make_config(
+            email_sender="user@qq.com",
+            email_password="PASS",
+            email_receivers=["default@example.com"],
+        )
+        mock_get_config.return_value = cfg
+
+        service = NotificationService()
+
+        ok = service.send("[dsa-market-region]: # (cn)\n\n# 🎯 Market Review\n\nBody")
+
+        self.assertTrue(ok)
+        msg = mock_smtp_ssl.return_value.send_message.call_args[0][0]
+        payloads = msg.get_payload()
+        self.assertNotIn("[dsa-market-region]", payloads[0].get_payload(decode=True).decode("utf-8"))
+        self.assertNotIn("[dsa-market-region]", payloads[1].get_payload(decode=True).decode("utf-8"))
+
+    @mock.patch("src.notification.get_config")
+    def test_email_text_fallback_strips_hidden_market_metadata_before_sender(
+        self, mock_get_config: mock.MagicMock
+    ):
+        cfg = _make_config(
+            email_sender="user@qq.com",
+            email_password="PASS",
+            email_receivers=["default@example.com"],
+        )
+        mock_get_config.return_value = cfg
+
+        service = NotificationService()
+        service.send_to_email = mock.MagicMock(return_value=True)
+
+        ok = service._send_to_static_channel(
+            NotificationChannel.EMAIL,
+            "[dsa-market-region]: # (cn)\n\n# 🎯 Market Review\n\nBody",
+            image_bytes=None,
+            email_stock_codes=None,
+            email_send_to_all=False,
+            route_type="report",
+        )
+
+        self.assertTrue(ok)
+        service.send_to_email.assert_called_once_with(
+            "# 🎯 Market Review\n\nBody",
+            receivers=None,
+        )
+
+    @mock.patch("src.notification.get_config")
+    def test_static_text_channels_strip_hidden_market_metadata_before_sender(
+        self, mock_get_config: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config()
+        service = NotificationService()
+        raw_content = "[dsa-market-region]: # (cn)\n\n# 🎯 Market Review\n\nBody"
+        expected = "# 🎯 Market Review\n\nBody"
+        cases = [
+            (NotificationChannel.FEISHU, "send_to_feishu"),
+            (NotificationChannel.DINGTALK, "send_to_dingtalk"),
+            (NotificationChannel.NTFY, "send_to_ntfy"),
+            (NotificationChannel.GOTIFY, "send_to_gotify"),
+            (NotificationChannel.PUSHPLUS, "send_to_pushplus"),
+            (NotificationChannel.SERVERCHAN3, "send_to_serverchan3"),
+            (NotificationChannel.CUSTOM, "send_to_custom"),
+            (NotificationChannel.ASTRBOT, "send_to_astrbot"),
+        ]
+
+        for channel, method_name in cases:
+            with self.subTest(channel=channel.value), mock.patch.object(
+                service, method_name, return_value=True
+            ) as mock_sender:
+                ok = service._send_to_static_channel(
+                    channel,
+                    raw_content,
+                    image_bytes=None,
+                    email_stock_codes=None,
+                    email_send_to_all=False,
+                    route_type="report",
+                )
+
+                self.assertTrue(ok)
+                mock_sender.assert_called_once_with(expected)
+
+    @mock.patch("src.notification.get_config")
+    @mock.patch("smtplib.SMTP_SSL")
     def test_send_to_email_with_stock_group_routing(
         self, mock_smtp_ssl: mock.MagicMock, mock_get_config: mock.MagicMock
     ):
@@ -1147,9 +2387,15 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
         self.assertTrue(ok)
         mock_post.assert_called_once()
         
+    @mock.patch("src.notification_sender.feishu_sender.time.sleep")
     @mock.patch("src.notification.get_config")
     @mock.patch("requests.post")
-    def test_send_to_feishu_via_notification_service_requires_chunking(self, mock_post: mock.MagicMock, mock_get_config: mock.MagicMock):
+    def test_send_to_feishu_via_notification_service_requires_chunking(
+        self,
+        mock_post: mock.MagicMock,
+        mock_get_config: mock.MagicMock,
+        mock_sleep: mock.MagicMock,
+    ):
         cfg = _make_config(feishu_webhook_url="https://feishu.example", feishu_max_bytes=2000)
         mock_get_config.return_value = cfg
         mock_post.return_value = _make_response(200, {"code": 0})
@@ -1161,6 +2407,7 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertAlmostEqual(mock_post.call_count, 4, delta=1)
+        self.assertEqual(mock_sleep.call_count, mock_post.call_count - 1)
 
     @mock.patch("src.notification.get_config")
     @mock.patch("requests.post")
@@ -1257,7 +2504,35 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
         self.assertTrue(ok)
         mock_post.assert_called_once()
         self.assertEqual(mock_post.call_args.args[0], "https://ntfy.sh")
-        self.assertEqual(mock_post.call_args.kwargs["json"]["topic"], "dsa-topic")
+        self.assertEqual(
+            json.loads(mock_post.call_args.kwargs["data"].decode("utf-8"))["topic"],
+            "dsa-topic",
+        )
+
+    @mock.patch("src.notification_sender.ntfy_sender.time.sleep")
+    @mock.patch("src.notification.get_config")
+    @mock.patch("requests.post")
+    def test_send_long_report_to_ntfy_is_split_via_notification_service(
+        self,
+        mock_post: mock.MagicMock,
+        mock_get_config: mock.MagicMock,
+        _mock_sleep: mock.MagicMock,
+    ):
+        mock_get_config.return_value = _make_config(ntfy_url="https://ntfy.sh/dsa-topic")
+        mock_post.return_value = _make_response(200)
+        report = "\n\n---\n\n".join(
+            f"## 股票 {index}\n\n" + "中文分析正文。" * 120 for index in range(1, 7)
+        )
+
+        ok = NotificationService().send(report)
+
+        self.assertTrue(ok)
+        self.assertGreaterEqual(mock_post.call_count, 2)
+        for call in mock_post.call_args_list:
+            body = call.kwargs["data"]
+            self.assertLessEqual(len(body), 8192)
+            message = json.loads(body.decode("utf-8"))["message"]
+            self.assertLess(len(message.encode("utf-8")), 4096)
 
     @mock.patch("src.notification.get_config")
     def test_ntfy_url_without_topic_is_not_available(self, mock_get_config: mock.MagicMock):
@@ -1318,6 +2593,55 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
 
         self.assertTrue(ok)
         mock_post.assert_called_once()
+
+    @mock.patch("time.sleep")
+    @mock.patch("src.notification.get_config")
+    @mock.patch("requests.post")
+    def test_send_to_pushover_splits_a_section_longer_than_the_limit(
+        self, mock_post: mock.MagicMock, mock_get_config: mock.MagicMock, _mock_sleep: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(
+            pushover_user_key="USER",
+            pushover_api_token="TOKEN",
+        )
+        mock_post.return_value = _make_response(200, {"status": 1})
+        lines = [f"第{i:02d}行：缩量回踩均线获得支撑，等待放量确认后再加仓。" for i in range(40)]
+        content = "开头\n\n---\n\n" + "\n".join(lines) + "\n\n---\n\n结尾"
+
+        ok = NotificationService().send_to_pushover(content)
+
+        self.assertTrue(ok)
+        messages = [c.kwargs["data"]["message"] for c in mock_post.call_args_list]
+        self.assertTrue(all(len(m) <= 1024 for m in messages), [len(m) for m in messages])
+        delivered = "".join(messages)
+        for line in lines:
+            self.assertIn(line, delivered)
+
+    @mock.patch("time.sleep")
+    @mock.patch("src.notification.get_config")
+    @mock.patch("requests.post")
+    def test_send_to_pushover_skips_blank_chunks_for_exact_limit_line_with_blank_lines(
+        self, mock_post: mock.MagicMock, mock_get_config: mock.MagicMock, _mock_sleep: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(
+            pushover_user_key="USER",
+            pushover_api_token="TOKEN",
+        )
+        mock_post.return_value = _make_response(200, {"status": 1})
+        long_line = "A" * 1024
+        content = f"开头\n\n---\n\n\n{long_line}\n\n\n---\n\n结尾"
+
+        ok = NotificationService().send_to_pushover(content)
+
+        self.assertTrue(ok)
+        messages = [c.kwargs["data"]["message"] for c in mock_post.call_args_list]
+        self.assertTrue(messages)
+        self.assertTrue(all(len(m) <= 1024 for m in messages), [len(m) for m in messages])
+        self.assertTrue(all(m.strip() for m in messages), messages)
+        delivered = "".join(messages)
+        self.assertGreaterEqual(delivered.count("A"), len(long_line))
+        self.assertIn("开头", delivered)
+        self.assertIn("结尾", delivered)
 
     @mock.patch("src.notification.get_config")
     @mock.patch("requests.post")
@@ -1428,6 +2752,23 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
         self.assertTrue(ok)
         mock_post.assert_called_once()
 
+    @mock.patch("src.notification_sender.telegram_sender.time.sleep")
+    @mock.patch("src.notification.get_config")
+    @mock.patch("requests.post")
+    def test_send_to_telegram_via_notification_service_respects_flood_control(
+        self, mock_post, mock_get_config, mock_sleep
+    ):
+        mock_get_config.return_value = _make_config(telegram_bot_token="TOKEN", telegram_chat_id="123")
+        limited = requests.Response()
+        limited.status_code = 429
+        limited._content = b'{"ok": false, "parameters": {"retry_after": 37}}'
+        mock_post.side_effect = [limited, _make_response(200, {"ok": True})]
+
+        self.assertTrue(NotificationService().send("hello telegram"))
+
+        mock_sleep.assert_called_once_with(37)
+        self.assertEqual(mock_post.call_count, 2)
+
     @mock.patch("src.notification.get_config")
     @mock.patch("requests.post")
     def test_send_to_wechat_via_notification_service(self, mock_post: mock.MagicMock, mock_get_config: mock.MagicMock):
@@ -1443,9 +2784,15 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
         self.assertTrue(ok)
         mock_post.assert_called_once()
 
+    @mock.patch("src.notification_sender.wechat_sender.time.sleep")
     @mock.patch("src.notification.get_config")
     @mock.patch("requests.post")
-    def test_send_to_wechat_via_notification_service_requires_chunking(self, mock_post: mock.MagicMock, mock_get_config: mock.MagicMock):
+    def test_send_to_wechat_via_notification_service_requires_chunking(
+        self,
+        mock_post: mock.MagicMock,
+        mock_get_config: mock.MagicMock,
+        mock_sleep: mock.MagicMock,
+    ):
         cfg = _make_config(wechat_webhook_url="https://wechat.example", wechat_max_bytes=2000)
         mock_get_config.return_value = cfg
         mock_post.return_value = _make_response(200, {"errcode": 0})
@@ -1457,6 +2804,7 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertAlmostEqual(mock_post.call_count, 4, delta=1)
+        self.assertEqual(mock_sleep.call_count, mock_post.call_count - 1)
 
 
 if __name__ == "__main__":

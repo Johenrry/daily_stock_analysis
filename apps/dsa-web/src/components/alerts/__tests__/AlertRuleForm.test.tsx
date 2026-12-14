@@ -1,5 +1,7 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { UiLanguageProvider } from '../../../contexts/UiLanguageContext';
+import { UI_LANGUAGE_STORAGE_KEY } from '../../../utils/uiLanguage';
 import { AlertRuleForm } from '../AlertRuleForm';
 
 const { getAccounts } = vi.hoisted(() => ({
@@ -19,8 +21,18 @@ describe('AlertRuleForm', () => {
     onSubmit.mockReset();
     onSubmit.mockResolvedValue(undefined);
     getAccounts.mockReset();
+    window.localStorage.clear();
     getAccounts.mockResolvedValue({ accounts: [{ id: 9, name: 'Main', market: 'us', baseCurrency: 'USD', isActive: true }] });
   });
+
+  function renderEnglishForm() {
+    window.localStorage.setItem(UI_LANGUAGE_STORAGE_KEY, 'en');
+    render(
+      <UiLanguageProvider>
+        <AlertRuleForm onSubmit={onSubmit} />
+      </UiLanguageProvider>,
+    );
+  }
 
   it('submits a price_cross rule payload', async () => {
     render(<AlertRuleForm onSubmit={onSubmit} />);
@@ -210,6 +222,83 @@ describe('AlertRuleForm', () => {
     });
   });
 
+  it('renders portfolio alert type options in English UI mode', async () => {
+    renderEnglishForm();
+
+    fireEvent.change(screen.getByLabelText('Target scope'), { target: { value: 'portfolio_account' } });
+
+    await waitFor(() => expect(getAccounts).toHaveBeenCalledWith(false));
+    expect(screen.getByRole('option', { name: 'Portfolio drawdown' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Portfolio stop loss' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Info' })).toBeInTheDocument();
+    expect(screen.queryByText('组合回撤')).not.toBeInTheDocument();
+  });
+
+  it('keeps JP/KR out of market light options in Chinese UI mode', () => {
+    render(<AlertRuleForm onSubmit={onSubmit} />);
+
+    fireEvent.change(screen.getByLabelText('目标范围'), { target: { value: 'market' } });
+
+    expect(screen.getByRole('option', { name: 'A 股（cn）' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '港股（hk）' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '美股（us）' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: '日股（jp）' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: '韩股（kr）' })).not.toBeInTheDocument();
+  });
+
+  it('submits a market light status rule payload', async () => {
+    render(<AlertRuleForm onSubmit={onSubmit} />);
+
+    fireEvent.change(screen.getByLabelText('目标范围'), { target: { value: 'market' } });
+    expect(screen.getByRole('option', { name: 'A 股（cn）' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '港股（hk）' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: '美股（us）' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: '日股（jp）' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: '韩股（kr）' })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('市场区域'), { target: { value: 'hk' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建规则' }));
+
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+        targetScope: 'market',
+        target: 'hk',
+        alertType: 'market_light_status',
+        parameters: { statuses: ['red', 'yellow'] },
+      }));
+    });
+  });
+
+  it('keeps JP/KR out of market light options in English UI mode', () => {
+    renderEnglishForm();
+
+    fireEvent.change(screen.getByLabelText('Target scope'), { target: { value: 'market' } });
+
+    expect(screen.getByRole('option', { name: 'A-shares (cn)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Hong Kong (hk)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'US (us)' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Japan (jp)' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Korea (kr)' })).not.toBeInTheDocument();
+  });
+
+  it('submits a market light score-drop rule payload', async () => {
+    render(<AlertRuleForm onSubmit={onSubmit} />);
+
+    fireEvent.change(screen.getByLabelText('目标范围'), { target: { value: 'market' } });
+    fireEvent.change(screen.getByLabelText('市场区域'), { target: { value: 'us' } });
+    fireEvent.change(screen.getByLabelText('规则类型'), { target: { value: 'market_light_score_drop' } });
+    fireEvent.change(screen.getByLabelText('Score 下降阈值'), { target: { value: '12' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建规则' }));
+
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+        targetScope: 'market',
+        target: 'us',
+        alertType: 'market_light_score_drop',
+        parameters: { minDrop: 12 },
+      }));
+    });
+  });
+
   it('keeps all account option when account loading fails', async () => {
     getAccounts.mockRejectedValueOnce(new Error('boom'));
     render(<AlertRuleForm onSubmit={onSubmit} />);
@@ -230,5 +319,64 @@ describe('AlertRuleForm', () => {
     await waitFor(() => expect(onSubmit).toHaveBeenCalled());
     expect(screen.getByLabelText('标的代码')).toHaveValue('aapl');
     expect(screen.getByLabelText('价格阈值')).toHaveValue(200);
+  });
+
+  it('guards double-submit while onSubmit is pending and allows retry after rejection', async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    onSubmit
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => {
+        rejectFirst = reject;
+      }))
+      .mockResolvedValueOnce(true);
+
+    render(<AlertRuleForm onSubmit={onSubmit} />);
+
+    fireEvent.change(screen.getByLabelText('标的代码'), { target: { value: '600519' } });
+    fireEvent.change(screen.getByLabelText('价格阈值'), { target: { value: '1800' } });
+
+    const submitButton = screen.getByRole('button', { name: '创建规则' });
+    fireEvent.click(submitButton);
+    fireEvent.click(submitButton);
+
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      rejectFirst(new Error('network error'));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText('标的代码')).toHaveValue('600519');
+    fireEvent.click(submitButton);
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByLabelText('标的代码')).toHaveValue(''));
+  });
+
+  it('skips post-submit form reset cleanly after unmount', async () => {
+    let resolveSubmit!: (value: boolean) => void;
+    onSubmit.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+      resolveSubmit = resolve;
+    }));
+
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { unmount } = render(<AlertRuleForm onSubmit={onSubmit} />);
+
+      fireEvent.change(screen.getByLabelText('标的代码'), { target: { value: 'aapl' } });
+      fireEvent.change(screen.getByLabelText('价格阈值'), { target: { value: '200' } });
+      fireEvent.click(screen.getByRole('button', { name: '创建规则' }));
+
+      await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+      unmount();
+
+      await act(async () => {
+        resolveSubmit(true);
+        await Promise.resolve();
+      });
+
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

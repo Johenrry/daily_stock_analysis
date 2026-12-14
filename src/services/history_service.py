@@ -12,25 +12,69 @@ Responsibilities:
 from __future__ import annotations
 import json
 import logging
-from datetime import date, datetime, timedelta
+import re
+from datetime import date, datetime, time, timedelta
 from typing import Optional, Dict, Any, List, Tuple, TYPE_CHECKING
 
+from zoneinfo import ZoneInfo
+
+from data_provider.us_index_mapping import get_us_stock_yf_symbol, normalize_us_hyphen_symbol
 from src.config import get_config, resolve_news_window_days
+from src.formatters import markdown_to_plain_text
+from src.data.stock_index_loader import resolve_index_stock_code
+from src.services.stock_code_utils import resolve_daily_stock_identity
 from src.report_language import (
     get_bias_status_emoji,
     get_localized_stock_name,
     get_report_labels,
+    get_sentiment_label,
     get_signal_level,
     get_chip_unavailable_reason,
     is_chip_structure_unavailable,
     localize_bias_status,
     localize_chip_health,
-    localize_operation_advice,
+    localize_conflict_severity,
+    localize_consensus_level,
+    localize_strategy_signal,
+    localize_strategy_skill,
+    localize_strategy_synthesis_summary,
     localize_trend_prediction,
     normalize_report_language,
+    normalize_strategy_synthesis_payload,
+    strategy_invalid_opinion_count,
 )
 from src.storage import DatabaseManager
-from src.utils.data_processing import normalize_model_used, parse_json_field
+from src.services.run_diagnostics import build_run_diagnostic_summary
+from src.services.empty_news import (
+    empty_news_disclosure,
+    empty_news_disclosure_from_stored,
+    persisted_news_evidence_present,
+    persisted_news_result_state,
+)
+from src.market_phase_summary import (
+    extract_market_phase_summary,
+    rebuild_market_phase_summary_for_stock_code,
+)
+from src.schemas.decision_action import (
+    display_action_fields,
+    display_action_fields_for_result,
+    display_operation_advice_for_result,
+)
+from src.schemas.decision_scale import extract_decision_guardrail_reason
+from src.utils.sniper_points import find_sniper_points
+from src.utils.data_processing import (
+    extract_realtime_detail_fields,
+    normalize_model_used,
+    parse_json_field,
+    signal_attribution_has_content,
+    signal_attribution_weight_items,
+)
+from src.services.report_renderer import (
+    build_checklist_markdown_lines,
+    clean_position_value,
+    clean_sniper_value,
+    format_attribution_weights_line,
+)
 
 if TYPE_CHECKING:
     from src.analyzer import AnalysisResult
@@ -62,29 +106,200 @@ class HistoryService:
             db_manager: Database manager (optional, defaults to singleton instance)
         """
         self.db = db_manager or DatabaseManager.get_instance()
+
+    @staticmethod
+    def _serialize_created_at(value: Optional[datetime]) -> Optional[str]:
+        """Serialize stored server-local timestamps with an explicit offset."""
+        if value is None:
+            return None
+        return value.astimezone().isoformat()
+
+    @staticmethod
+    def _history_code_filter_candidates(
+        stock_code: str,
+        *,
+        market_hint: Optional[str] = None,
+    ) -> List[str]:
+        raw_code = str(stock_code or "").strip()
+        if not raw_code:
+            return []
+
+        candidates: List[str] = []
+
+        def add(candidate: str) -> None:
+            candidate = str(candidate or "").strip().upper()
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+
+        trusted_market = str(market_hint or "").strip().lower()
+        if trusted_market:
+            identity = resolve_daily_stock_identity(raw_code, market_hint=trusted_market)
+            if identity is None or identity.market != trusted_market:
+                return []
+            for candidate in identity.code_candidates:
+                candidate_text = str(candidate or "").strip()
+                if candidate_text.isdigit():
+                    unhinted_identity = resolve_daily_stock_identity(candidate_text)
+                    if unhinted_identity is None or unhinted_identity.market != trusted_market:
+                        continue
+                add(candidate)
+            return candidates
+
+        try:
+            from data_provider.base import (
+                canonical_stock_code,
+                is_bse_code,
+                normalize_stock_code,
+            )
+            from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+
+            # PR #2312: parser-aware index branch. ``parse_analysis_target``
+            # (with the index registry) is the single asset-type authority. When
+            # the query token is a registered INDEX, the persisted-read candidate
+            # set must be exactly:
+            #   1. the lowercase parser canonical (``sh000016`` / ``csi930955`` —
+            #      the current storage form),
+            #   2. the legacy uppercase canonical (``SH000016`` / ``CSI930955`` —
+            #      how pre-fix records were saved), and
+            #   3. every explicit alias/display form (``000016.SH`` /
+            #      ``930955.CSI`` — ``IndexEntry.aliases``).
+            # The bare same-code stock (``000016`` / ``930955``) is deliberately
+            # excluded so an index record is never reachable through a stock
+            # query and vice versa. This unifies the previous CSI-only convergence
+            # (PR #2267) with the SH/SZ index identity so all three namespaces
+            # share one branch.
+            target = parse_analysis_target(raw_code)
+            if target.asset_type == ParseStatus.INDEX:
+                index_keys = [target.canonical_id]
+                legacy_upper = (
+                    canonical_stock_code(target.canonical_id)
+                    or target.canonical_id.upper()
+                )
+                if legacy_upper and legacy_upper not in index_keys:
+                    index_keys.append(legacy_upper)
+                entry = target.matched_index
+                if entry is not None:
+                    for alias in entry.aliases:
+                        alias = str(alias or "").strip()
+                        if not alias:
+                            continue
+                        if alias not in index_keys:
+                            index_keys.append(alias)
+                        # sqlite ``IN`` comparison is case-sensitive: a legacy
+                        # record may have been persisted under the uppercase
+                        # alias form (``SZ399300`` for registry alias
+                        # ``sz399300``), so the persisted-read candidate set must
+                        # carry both the raw alias and its uppercase form. The
+                        # bare same-code stock (``000300``) is still never added.
+                        alias_upper = alias.upper()
+                        if alias_upper and alias_upper not in index_keys:
+                            index_keys.append(alias_upper)
+                for key in index_keys:
+                    if key and key not in candidates:
+                        candidates.append(key)
+                return candidates
+
+            raw_canonical = canonical_stock_code(raw_code)
+            normalized = canonical_stock_code(normalize_stock_code(raw_canonical))
+        except Exception:
+            add(raw_code)
+            return candidates
+
+        def add_hk_variants(digits: str) -> None:
+            if not digits or not digits.isdigit():
+                return
+
+            normalized_digits = digits.zfill(5)
+            add(f"HK{normalized_digits}")
+            add(f"{normalized_digits}.HK")
+
+            unpadded_digits = digits.lstrip("0")
+            if unpadded_digits:
+                add(f"{unpadded_digits}.HK")
+
+        resolved = resolve_index_stock_code(raw_canonical) or resolve_index_stock_code(normalized)
+        resolved_normalized = ""
+        if resolved:
+            try:
+                resolved_normalized = canonical_stock_code(normalize_stock_code(resolved))
+            except Exception:
+                resolved_normalized = resolved
+            add(resolved)
+            add(resolved_normalized)
+            resolved_base = str(resolved_normalized or resolved).split(".", 1)[0]
+            if resolved_base and resolved_base.isdigit():
+                add(resolved_base)
+
+        add(raw_canonical)
+        add(normalized)
+
+        yahoo_symbol = get_us_stock_yf_symbol(normalized)
+        if yahoo_symbol:
+            add(yahoo_symbol)
+            add(normalize_us_hyphen_symbol(yahoo_symbol) or yahoo_symbol)
+
+        if normalized.startswith("HK") and normalized[2:].isdigit():
+            add_hk_variants(normalized[2:])
+        elif normalized.isdigit() and len(normalized) == 5:
+            add_hk_variants(normalized)
+        elif normalized.isdigit() and len(normalized) == 6:
+            exchange = None
+            if is_bse_code(normalized):
+                exchange = "BJ"
+            elif normalized.startswith(("5", "6", "9")):
+                exchange = "SH"
+            elif normalized.startswith(("0", "1", "2", "3")):
+                exchange = "SZ"
+
+            if exchange:
+                add(f"{normalized}.{exchange}")
+                add(f"{exchange}{normalized}")
+                if exchange == "SH":
+                    add(f"{normalized}.SS")
+                    add(f"SS{normalized}")
+
+        return candidates
     
     def get_history_list(
         self,
         stock_code: Optional[str] = None,
+        report_type: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         page: int = 1,
-        limit: int = 20
+        limit: int = 20,
+        include_ambiguous_numeric_aliases: bool = True,
+        market_hint: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Get history analysis list.
         
         Args:
             stock_code: Stock code filter
+            report_type: Report type filter
             start_date: Start date (YYYY-MM-DD)
             end_date: End date (YYYY-MM-DD)
             page: Page number
             limit: Items per page
+            include_ambiguous_numeric_aliases: Whether to include bare numeric
+                aliases that may collide across offshore markets.
+            market_hint: Trusted market identity for candidate expansion. When
+                present, candidates from other indexed markets are excluded.
             
         Returns:
             Dictionary containing total count and items
         """
         try:
+            if stock_code:
+                stock_code = self._history_code_filter_candidates(
+                    stock_code,
+                    market_hint=market_hint,
+                )
+                if not include_ambiguous_numeric_aliases and not market_hint:
+                    stock_code = [candidate for candidate in stock_code if not candidate.isdigit()]
+                if not stock_code:
+                    return {"total": 0, "items": []}
+
             # Parse date parameters
             start_dt = None
             end_dt = None
@@ -93,13 +308,13 @@ class HistoryService:
                 try:
                     start_dt = datetime.strptime(start_date, "%Y-%m-%d").date()
                 except ValueError:
-                    logger.warning(f"无效的 start_date 格式: {start_date}")
+                    logger.warning(f"Invalid start_date format: {start_date}")
             
             if end_date:
                 try:
                     end_dt = datetime.strptime(end_date, "%Y-%m-%d").date()
                 except ValueError:
-                    logger.warning(f"无效的 end_date 格式: {end_date}")
+                    logger.warning(f"Invalid end_date format: {end_date}")
             
             # Calculate offset
             offset = (page - 1) * limit
@@ -107,6 +322,7 @@ class HistoryService:
             # Use new paginated query method
             records, total = self.db.get_analysis_history_paginated(
                 code=stock_code,
+                report_type=report_type,
                 start_date=start_dt,
                 end_date=end_dt,
                 offset=offset,
@@ -116,16 +332,7 @@ class HistoryService:
             # Convert to response format
             items = []
             for record in records:
-                items.append({
-                    "id": record.id,
-                    "query_id": record.query_id,
-                    "stock_code": record.code,
-                    "stock_name": record.name,
-                    "report_type": record.report_type,
-                    "sentiment_score": record.sentiment_score,
-                    "operation_advice": record.operation_advice,
-                    "created_at": record.created_at.isoformat() if record.created_at else None,
-                })
+                items.append(self._record_to_list_item_dict(record))
             
             return {
                 "total": total,
@@ -133,10 +340,433 @@ class HistoryService:
             }
             
         except Exception as e:
-            logger.error(f"查询历史列表失败: {e}", exc_info=True)
-            return {"total": 0, "items": []}
+            logger.error(f"Failed to query history list: {e}", exc_info=True)
+            raise
 
-    def _resolve_record(self, record_id: str):
+    @staticmethod
+    def _safe_float(value: Any) -> Optional[float]:
+        if value is None:
+            return None
+        try:
+            if isinstance(value, str):
+                value = value.strip().replace("%", "")
+                if not value:
+                    return None
+            parsed = float(value)
+            return parsed if parsed == parsed else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _first_present(*values: Any) -> Any:
+        for value in values:
+            if value is not None and value != "":
+                return value
+        return None
+
+    def _extract_history_market_fields(self, context_snapshot: Any) -> Dict[str, Optional[float]]:
+        snapshot_obj = parse_json_field(context_snapshot)
+        realtime_fields = extract_realtime_detail_fields(snapshot_obj)
+
+        volume_ratio = None
+        turnover_rate = None
+        if isinstance(snapshot_obj, dict):
+            enhanced = snapshot_obj.get("enhanced_context")
+            realtime = enhanced.get("realtime") if isinstance(enhanced, dict) else None
+            quote_raw = snapshot_obj.get("realtime_quote_raw")
+            quote = snapshot_obj.get("realtime_quote")
+            for source in (realtime, quote_raw, quote):
+                if not isinstance(source, dict):
+                    continue
+                if volume_ratio is None:
+                    volume_ratio = self._first_present(
+                        source.get("volume_ratio"),
+                        source.get("volumeRatio"),
+                    )
+                if turnover_rate is None:
+                    turnover_rate = self._first_present(
+                        source.get("turnover_rate"),
+                        source.get("turnoverRate"),
+                        source.get("turnover"),
+                    )
+
+        return {
+            "current_price": self._safe_float(realtime_fields.get("current_price")),
+            "change_pct": self._safe_float(realtime_fields.get("change_pct")),
+            "volume_ratio": self._safe_float(volume_ratio),
+            "turnover_rate": self._safe_float(turnover_rate),
+        }
+
+    @staticmethod
+    def _display_stock_code(raw_code: Any) -> str:
+        code = str(raw_code or "").strip()
+        if not code:
+            return code
+        from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+
+        try:
+            target = parse_analysis_target(code)
+        except Exception:
+            return resolve_index_stock_code(code) or code
+        if target.asset_type == ParseStatus.INDEX:
+            # PR #2312: registered index records always surface the parser
+            # canonical (lowercase ``sh000300`` / ``csi930955``), even when the
+            # persisted row was saved under a legacy uppercase canonical or an
+            # explicit alias (``SH000016`` / ``000016.SH`` / ``sz399300`` /
+            # ``000300.CSI``). Web identity keys therefore only need a simple
+            # case fold for API/task/report codes — they must never guess a
+            # canonical from prefixes/suffixes.
+            return target.canonical_id
+        return resolve_index_stock_code(code) or code
+
+    def _display_market_phase_summary(self, stock_code: str, context_snapshot: Any) -> Any:
+        return rebuild_market_phase_summary_for_stock_code(
+            self._display_stock_code(stock_code),
+            context_snapshot,
+        )
+
+    _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+    # parser 的港股股票 canonical（``hk00700``，OR-COR-22ed4583）
+    _HK_STOCK_CANONICAL_RE = re.compile(r"^hk\d{5}$")
+
+    # 美股类别股拼写：字母-分隔符-字母（``BRK-B``/``BRK.B``/``BAC-PL``，
+    # OR-COR-e330eb05）。两侧都必须是字母——带数字的 A 股市场标记（``002460.SZ``）
+    # 不属于类别股，仍走展示码归一化。
+    _US_CLASS_SHARE_CODE_RE = re.compile(r"^[A-Z]{1,5}[-.][A-Z]{1,5}$")
+
+    @staticmethod
+    def shanghai_day_bounds_local(query_date: date) -> Tuple[datetime, datetime]:
+        """北京日历日 ``[00:00, +1d)`` 折算为服务器本地 naive 半开区间。
+
+        issue #1661 spec 3：归组/筛选口径 = 北京时间（Asia/Shanghai）的分析
+        生成日期。存储层 created_at 为服务器本地 naive 时间，边界需显式换算。
+        """
+        start_bj = datetime.combine(query_date, time.min, tzinfo=HistoryService._SHANGHAI_TZ)
+        end_bj = start_bj + timedelta(days=1)
+        start_local = start_bj.astimezone().replace(tzinfo=None)
+        end_local = end_bj.astimezone().replace(tzinfo=None)
+        return start_local, end_local
+
+    @staticmethod
+    def _daily_group_key(raw_code: Any, display_code: str) -> str:
+        """按日回看归组 key（与个股栏 ``_stock_bar_group_key`` 同口径）。
+
+        仅注册指数按 parser canonical 收敛显式变体（``SH000016``/``000016.CSI`` →
+        ``sh000016``），且绝不与同号裸码股票折叠（``sz399001`` 指数 ≠ ``399001``
+        股票，OR-COR-a911f1cb）；股票沿用展示代码归一化——旧日韩裸码 ``005930``
+        经股票索引解析为 ``005930.KS`` 后与现行写法合并、``002460``/``002460.SZ``
+        合并（OR-COR-c9984f4e）。parser 失败时回退既有展示归一化。
+
+        例外（OR-COR-22ed4583）：港股股票同样取 parser canonical。展示码归一化
+        只会给带市场标记的写法补 ``HK`` 前缀，裸码 ``00700`` 原样保留，于是同一只
+        腾讯被拆成 ``00700`` 与 ``HK00700`` 两行、各自判「最新分析」。parser 对
+        ``00700`` / ``HK00700`` / ``00700.HK`` 一律给出 ``hk00700``。
+
+        例外（OR-COR-e330eb05）：美股类别股同样取 parser canonical——``BRK-B``/
+        ``BRK.B`` 是同一只伯克希尔的两种写法，既有历史查询对两类拼写都生成双候选
+        （``normalize_us_hyphen_symbol``），parser 对两者给出同一 canonical；
+        展示码归一化保留连字符/点号差异，同日两份分析被拆成两行、各自份数 1，
+        且 ``BRK.B`` 行误判 is_latest。收敛仅限「字母-分隔符-字母」的类别股拼写
+        （``BRK-B``/``BAC-PL``）：带数字的 A 股写法（``002460.SZ``）与纯字母普通
+        代码不适用——parser 对其余股票的 canonical 不能直接当归组键（裸 ``005930``
+        会被判成深市 ``sz005930``、``USAPPL`` 被截成 ``APPL``），这些仍走展示码
+        归一化。
+        """
+        from data_provider.base import normalize_stock_code
+        from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+
+        code = str(raw_code or "").strip()
+        upper_code = code.upper()
+        is_us_class_share = bool(
+            code and HistoryService._US_CLASS_SHARE_CODE_RE.match(upper_code)
+        )
+        if code:
+            try:
+                target = parse_analysis_target(code)
+            except Exception:
+                target = None
+            if target is not None and target.canonical_id:
+                if target.asset_type == ParseStatus.INDEX:
+                    return target.canonical_id
+                canonical = str(target.canonical_id).lower()
+                if (
+                    target.asset_type == ParseStatus.STOCK
+                    and HistoryService._HK_STOCK_CANONICAL_RE.match(canonical)
+                ):
+                    return canonical
+                if target.asset_type == ParseStatus.STOCK and is_us_class_share:
+                    return str(target.canonical_id)
+            elif is_us_class_share:
+                # parser 未能解析该拼写时仍按类别股契约折叠（BRK-B → BRK.B），
+                # 与解析成功的兄弟拼写保持同组（OR-COR-e330eb05）
+                from data_provider.us_index_mapping import normalize_us_hyphen_symbol
+
+                folded = normalize_us_hyphen_symbol(code)
+                if folded:
+                    return folded
+        return normalize_stock_code(display_code or "")
+
+    def get_daily_history(
+        self,
+        query_date: Optional[date],
+        language: str = "zh",
+        page: int = 1,
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        """按北京时间分析生成日期获取每股当日最新分析（issue #1661）。
+
+        query_date 缺省时（issue #2789）返回全部历史记录按分析时间倒序的分页
+        结果（不做按日归组，每条记录一行，analysis_count=1），供首页历史区
+        「默认全量」视图使用；is_latest 仍按全局 per-code 最新 id 标注。
+
+        存储层单次快照（``get_daily_history_snapshot``）按上海时区边界取当日
+        per-raw-code 最新全集 + 当日份数 + 全局 per-code 最新 id → 按
+        ``_daily_group_key`` 合并代码变体（取 id 最大，份数求和）→ 排序分页 →
+        is_latest 按规范化 code 与全局 MAX(id) 比对（被任一写法的更新分析取代
+        即过期）。轻量行不含价位字段（spec 1：价位放报告详情）。
+        """
+        page = max(int(page or 1), 1)
+        limit = max(int(limit or 20), 1)
+
+        if query_date is None:
+            # issue #2789：无日期 = 全量视图，存储层直接按分析时间倒序切页
+            records, total, global_latest_by_raw_code = self.db.get_daily_history_all_snapshot(
+                offset=(page - 1) * limit, limit=limit,
+            )
+            page_entries: List[Dict[str, Any]] = [
+                {"record": record, "day_count": 1} for record in records
+            ]
+        else:
+            day_start, day_end = self.shanghai_day_bounds_local(query_date)
+            records, global_latest_by_raw_code = self.db.get_daily_history_snapshot(
+                day_start=day_start, day_end=day_end,
+            )
+
+            # 规范化合并：同一 group key 只保留 id 最大的一条，当日份数求和
+            merged: Dict[str, Any] = {}
+            for record, day_count in records:
+                raw_code = str(getattr(record, "code", "") or "")
+                display_code = self._display_stock_code(raw_code)
+                group_key = self._daily_group_key(raw_code, display_code)
+                current = merged.get(group_key)
+                if current is None:
+                    merged[group_key] = {"record": record, "day_count": day_count}
+                else:
+                    current["day_count"] += day_count
+                    if int(getattr(record, "id", 0) or 0) > int(getattr(current["record"], "id", 0) or 0):
+                        current["record"] = record
+
+            ordered = sorted(
+                merged.values(),
+                key=lambda entry: (
+                    getattr(entry["record"], "created_at", None) or datetime.min,
+                    int(getattr(entry["record"], "id", 0) or 0),
+                ),
+                reverse=True,
+            )
+
+            total = len(ordered)
+            start = (page - 1) * limit
+            page_entries = ordered[start:start + limit]
+
+        # is_latest：与当日列表同一次读取快照的全局聚合（OR-COR-afa444c6），
+        # 按规范化 code 归组取全局最大 id
+        global_latest_by_group: Dict[str, int] = {}
+        if page_entries:
+            for raw_code, max_id in (global_latest_by_raw_code or {}).items():
+                display = self._display_stock_code(str(raw_code or ""))
+                group_key = self._daily_group_key(str(raw_code or ""), display)
+                if group_key not in global_latest_by_group or int(max_id) > global_latest_by_group[group_key]:
+                    global_latest_by_group[group_key] = int(max_id)
+
+        items: List[Dict[str, Any]] = []
+        for entry in page_entries:
+            record = entry["record"]
+            raw_code = str(getattr(record, "code", "") or "")
+            display_code = self._display_stock_code(raw_code)
+            group_key = self._daily_group_key(raw_code, display_code)
+            record_id = int(getattr(record, "id", 0) or 0)
+            raw_result = parse_json_field(getattr(record, "raw_result", None))
+            # 摘要列缺失时回退 raw_result（与 /history/stocks 个股栏同语义，
+            # OR-COM-cb90db57），动作计算使用补齐后的评分/建议。
+            score = self._coalesce_int(
+                getattr(record, "sentiment_score", None),
+                self._raw_result_fallback_value(raw_result, "sentiment_score"),
+            )
+            operation_advice = self._coalesce_text(
+                getattr(record, "operation_advice", None),
+                self._raw_result_fallback_value(raw_result, "operation_advice"),
+            )
+            # 明确动作与语言同个股栏一样从 raw_result 顶层 + summary/dashboard 容器
+            # 提取（OR-COM-cb90db57）：旧记录的 action=avoid 可能只存于嵌套字段，
+            # 只读顶层会退化成按评分推断的「买入」。
+            action_fields = self._decision_action_fields_for_record(
+                record,
+                raw_result,
+                sentiment_score=score,
+                operation_advice=operation_advice,
+                explicit_action=self._raw_result_fallback_value(raw_result, "action"),
+                report_language=normalize_report_language(
+                    self._raw_result_fallback_value(raw_result, "report_language")
+                ),
+            )
+            items.append(
+                {
+                    "id": record_id,
+                    "code": display_code,
+                    "name": str(getattr(record, "name", None) or ""),
+                    "report_type": str(getattr(record, "report_type", None) or ""),
+                    "sentiment_score": score,
+                    # score 补齐后仍缺失（NULL）保持 label 缺失，不落回 0 分的"极度悲观"。
+                    "sentiment_label": (
+                        get_sentiment_label(int(score), language)
+                        if score is not None
+                        else None
+                    ),
+                    "operation_advice": operation_advice,
+                    "action": action_fields["action"],
+                    "action_label": action_fields["action_label"],
+                    "trend_prediction": getattr(record, "trend_prediction", None),
+                    "is_latest": global_latest_by_group.get(group_key) == record_id,
+                    "analysis_count": int(entry["day_count"]),
+                    # 列表按北京日归组，行内钟点同样以北京时区呈现（OR-COR-71b5736f）
+                    "created_at": self._serialize_created_at_shanghai(
+                        getattr(record, "created_at", None)
+                    ) or "",
+                }
+            )
+
+        return {"total": total, "page": page, "limit": limit, "items": items}
+
+    @staticmethod
+    def _serialize_created_at_shanghai(value: Optional[datetime]) -> Optional[str]:
+        """Serialize stored timestamps in Beijing time with an explicit offset.
+
+        存储为服务器本地 naive 时间（tz-aware 值按原时区折算）。列表按北京日
+        归组，行内钟点必须同口径（OR-COR-71b5736f），不得暴露服务器本地钟点。
+        """
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            value = value.astimezone()
+        return value.astimezone(HistoryService._SHANGHAI_TZ).isoformat()
+
+    @staticmethod
+    def _raw_result_fallback_value(raw_result: Any, key: str) -> Any:
+        """Mirror ``/history/stocks`` 的 ``_raw_result_value``：顶层 + summary/dashboard 容器。"""
+        if not isinstance(raw_result, dict):
+            return None
+        value = raw_result.get(key)
+        if value is not None and value != "":
+            return value
+        for container_key in ("summary", "dashboard"):
+            container = raw_result.get(container_key)
+            if isinstance(container, dict):
+                nested_value = container.get(key)
+                if nested_value is not None and nested_value != "":
+                    return nested_value
+        return None
+
+    @staticmethod
+    def _coalesce_int(*values: Any) -> Optional[int]:
+        for value in values:
+            if value is None or isinstance(value, bool):
+                continue
+            if isinstance(value, str) and not value.strip():
+                continue
+            try:
+                return int(float(value))
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    @staticmethod
+    def _coalesce_text(*values: Any) -> Optional[str]:
+        for value in values:
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+        return None
+
+    @staticmethod
+    def _extract_market_review_region(context_snapshot: Any) -> Optional[str]:
+        snapshot = parse_json_field(context_snapshot)
+        if not isinstance(snapshot, dict):
+            return None
+
+        region = snapshot.get("market_review_region")
+        if not isinstance(region, str):
+            payload = snapshot.get("market_review_payload")
+            region = payload.get("region") if isinstance(payload, dict) else None
+
+        normalized = region.strip() if isinstance(region, str) else ""
+        return normalized or None
+
+    def _record_to_list_item_dict(self, record) -> Dict[str, Any]:
+        raw_result = parse_json_field(getattr(record, "raw_result", None))
+        model_used = raw_result.get("model_used") if isinstance(raw_result, dict) else None
+        display_code = self._display_stock_code(record.code)
+        market_fields = self._extract_history_market_fields(
+            getattr(record, "context_snapshot", None)
+        )
+        market_phase_summary = self._display_market_phase_summary(
+            record.code,
+            getattr(record, "context_snapshot", None),
+        )
+        action_fields = self._decision_action_fields_for_record(record, raw_result)
+        analysis_summary = record.analysis_summary
+        if getattr(record, "report_type", None) == "market_review":
+            market_review_content = self._extract_market_review_content(record, raw_result)
+            analysis_summary = self._market_review_summary(
+                record.analysis_summary,
+                market_review_content,
+            )
+
+        return {
+            "id": record.id,
+            "query_id": record.query_id,
+            "stock_code": display_code,
+            "stock_name": record.name,
+            "report_type": record.report_type,
+            "region": self._extract_market_review_region(
+                getattr(record, "context_snapshot", None)
+            ),
+            "trend_prediction": record.trend_prediction,
+            "analysis_summary": analysis_summary,
+            "sentiment_score": record.sentiment_score,
+            "operation_advice": record.operation_advice,
+            "action": action_fields["action"],
+            "action_label": action_fields["action_label"],
+            "model_used": normalize_model_used(model_used),
+            "created_at": self._serialize_created_at(record.created_at),
+            "market_phase_summary": market_phase_summary,
+            "asset_type": self._asset_type_for_record(record),
+            **market_fields,
+        }
+
+    @staticmethod
+    def _asset_type_for_record(record) -> Optional[str]:
+        """Return the parser-derived optional ``asset_type`` for a history row.
+
+        Uses the *persisted* ``record.code`` (never the display code) via
+        :func:`asset_type_from_canonical_code`, so ``sh000016`` is ``index``,
+        bare ``000016`` is ``stock`` and market review rows (``MARKET``) omit
+        the field. Optional by contract: legacy clients simply ignore it.
+        """
+        from src.services.analysis_service import asset_type_from_canonical_code
+
+        return asset_type_from_canonical_code(getattr(record, "code", None))
+
+    def _resolve_record(
+        self,
+        record_id: str,
+        *,
+        code: Optional[str] = None,
+        report_type: Optional[str] = None,
+    ):
         """
         Resolve a record_id parameter to an AnalysisHistory object.
 
@@ -156,8 +786,15 @@ class HistoryService:
                 return record
         except (ValueError, TypeError):
             pass
-        # Fall back to query_id lookup
-        return self.db.get_latest_analysis_by_query_id(record_id)
+        # Fall back to query_id lookup. Keep the old no-kwargs call for
+        # unfiltered paths so existing test doubles and integrations remain compatible.
+        if code is None and report_type is None:
+            return self.db.get_latest_analysis_by_query_id(record_id)
+        return self.db.get_latest_analysis_by_query_id(
+            record_id,
+            code=code,
+            report_type=report_type,
+        )
 
     def resolve_and_get_detail(self, record_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -199,6 +836,77 @@ class HistoryService:
             logger.error(f"resolve_and_get_news failed for {record_id}: {e}", exc_info=True)
             return []
 
+    def resolve_and_get_diagnostics(self, record_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Resolve record_id and return a user-facing run diagnostic summary.
+
+        Legacy records without diagnostic snapshots return an ``unknown``
+        summary instead of failing. Storage and JSON parsing errors are
+        propagated so callers can surface backend failures accurately.
+        """
+        record = self._resolve_record(record_id)
+        if not record:
+            return None
+
+        return build_run_diagnostic_summary(
+            context_snapshot=self._parse_diagnostic_json_field(
+                getattr(record, "context_snapshot", None),
+                "context_snapshot",
+            ),
+            raw_result=self._parse_diagnostic_json_field(
+                getattr(record, "raw_result", None),
+                "raw_result",
+            ),
+            report_saved=True,
+            query_id=getattr(record, "query_id", None),
+            stock_code=getattr(record, "code", None),
+        )
+
+    def resolve_and_get_run_flow(
+        self,
+        record_id: str,
+        *,
+        code: Optional[str] = None,
+        report_type: Optional[str] = None,
+    ):
+        """
+        Resolve record_id and return a sanitized run-flow snapshot.
+
+        Uses the same strict JSON parsing behavior as diagnostics so malformed
+        persisted payloads surface as backend errors instead of partial graphs.
+        """
+        record = self._resolve_record(record_id, code=code, report_type=report_type)
+        if not record:
+            return None
+
+        from src.services.run_flow import build_history_run_flow_snapshot
+
+        return build_history_run_flow_snapshot(
+            record,
+            context_snapshot=self._parse_diagnostic_json_field(
+                getattr(record, "context_snapshot", None),
+                "context_snapshot",
+            ),
+            raw_result=self._parse_diagnostic_json_field(
+                getattr(record, "raw_result", None),
+                "raw_result",
+            ),
+        )
+
+    @staticmethod
+    def _parse_diagnostic_json_field(value: Any, field_name: str) -> Any:
+        """Strict JSON parser for persisted diagnostic inputs."""
+        if value is None:
+            return None
+        if isinstance(value, str):
+            if not value.strip():
+                return None
+            try:
+                return json.loads(value)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                raise ValueError(f"invalid {field_name} JSON") from exc
+        return value
+
     def get_history_detail_by_id(self, record_id: int) -> Optional[Dict[str, Any]]:
         """
         Get history report detail.
@@ -218,8 +926,20 @@ class HistoryService:
                 return None
             return self._record_to_detail_dict(record)
         except Exception as e:
-            logger.error(f"根据 ID 查询历史详情失败: {e}", exc_info=True)
+            logger.error(f"Failed to query history details by ID: {e}", exc_info=True)
             return None
+
+    def get_latest_fundamental_snapshot(
+        self,
+        *,
+        query_id: str,
+        stock_code: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Read the same persisted fundamental fallback used by history detail APIs."""
+        return self.db.get_latest_fundamental_snapshot(
+            query_id=query_id,
+            code=stock_code,
+        )
 
     @staticmethod
     def _normalize_display_sniper_value(value: Any) -> Optional[str]:
@@ -238,7 +958,7 @@ class HistoryService:
             for candidate in (raw_result.get("dashboard"), raw_result):
                 if not isinstance(candidate, dict):
                     continue
-                raw_points = DatabaseManager._find_sniper_in_dashboard(candidate) or raw_points
+                raw_points = find_sniper_points(candidate) or raw_points
                 if any(raw_points.get(k) is not None for k in ("ideal_buy", "secondary_buy", "stop_loss", "take_profit")):
                     break
 
@@ -266,6 +986,42 @@ class HistoryService:
             return news_content
         return None
 
+    @staticmethod
+    def _market_review_summary(
+        persisted_summary: Any,
+        markdown: Any,
+        *,
+        limit: int = 120,
+    ) -> Optional[str]:
+        """Return a stable short summary without leaking report Markdown or metadata."""
+        persisted = str(persisted_summary or "").strip()
+        if persisted:
+            return persisted
+
+        source = str(markdown or "").strip()
+        if not source:
+            return None
+
+        # Full reports can contain internal reference metadata, tables, links and
+        # fenced diagnostic payloads. Keep readable prose only for summary fields.
+        source = re.sub(r"```[^\n]*\n.*?```", " ", source, flags=re.DOTALL)
+        source = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", source)
+        source = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", source)
+        source = re.sub(r"<[^>]+>", " ", source)
+        # Strip table pipes before markdown_to_plain_text so prose excerpts stay flat
+        # without injecting bullet markers from notification table flattening.
+        source = re.sub(r"[`~|]", " ", source)
+        text = markdown_to_plain_text(source)
+        text = re.sub(r"[`~|]", " ", text)
+        text = re.sub(r"^\s*:?-{3,}:?(?:\s+:?-{3,}:?)+\s*$", " ", text, flags=re.MULTILINE)
+        text = re.sub(r"^[+\d]+[.)]\s+", "", text, flags=re.MULTILINE)
+        text = re.sub(r"\s+", " ", text).strip(" •-—")
+        if not text:
+            return None
+        if len(text) > limit:
+            return text[:limit].rstrip() + "…"
+        return text
+
     def _record_to_detail_dict(self, record) -> Dict[str, Any]:
         """
         Convert an AnalysisHistory ORM record to a detail response dict.
@@ -283,20 +1039,40 @@ class HistoryService:
             except json.JSONDecodeError:
                 context_snapshot = record.context_snapshot
 
+        report_language = normalize_report_language(
+            raw_result.get("report_language") if isinstance(raw_result, dict) else None
+        )
+        news_disclosure = empty_news_disclosure_from_stored(
+            raw_result,
+            context_snapshot,
+            report_language,
+        )
+
         market_review_content = None
+        analysis_summary = record.analysis_summary
         if getattr(record, "report_type", None) == "market_review":
             market_review_content = self._extract_market_review_content(record, raw_result)
+            analysis_summary = self._market_review_summary(
+                record.analysis_summary,
+                market_review_content,
+            )
 
+        action_fields = self._decision_action_fields_for_record(record, raw_result)
+        display_code = self._display_stock_code(record.code)
+        market_phase_summary = self._display_market_phase_summary(record.code, context_snapshot)
         return {
             "id": record.id,
             "query_id": record.query_id,
-            "stock_code": record.code,
+            "stock_code": display_code,
+            "storage_stock_code": str(record.code or "").strip(),
             "stock_name": record.name,
             "report_type": record.report_type,
-            "created_at": record.created_at.isoformat() if record.created_at else None,
+            "created_at": self._serialize_created_at(record.created_at),
             "model_used": model_used,
-            "analysis_summary": market_review_content or record.analysis_summary,
+            "analysis_summary": analysis_summary,
             "operation_advice": record.operation_advice,
+            "action": action_fields["action"],
+            "action_label": action_fields["action_label"],
             "trend_prediction": record.trend_prediction,
             "sentiment_score": record.sentiment_score,
             "sentiment_label": self._get_sentiment_label(record.sentiment_score or 50),
@@ -305,9 +1081,48 @@ class HistoryService:
             "stop_loss": sniper_points.get("stop_loss"),
             "take_profit": sniper_points.get("take_profit"),
             "news_content": market_review_content or record.news_content,
+            "empty_news_disclosure": news_disclosure,
             "raw_result": raw_result,
             "context_snapshot": context_snapshot,
+            "market_phase_summary": market_phase_summary,
         }
+
+    def _decision_action_fields_for_record(
+        self,
+        record,
+        raw_result: Any,
+        *,
+        sentiment_score: Any = None,
+        operation_advice: Any = None,
+        explicit_action: Any = None,
+        report_language: Any = None,
+    ) -> Dict[str, Any]:
+        """Compute display action fields; overrides take precedence when not None.
+
+        ``sentiment_score``/``operation_advice`` 由调用方显式补齐（如列表服务把
+        raw_result 回退值并入，OR-COM-cb90db57）后传入，保证动作与展示口径一致；
+        缺省时保持既有行为（raw_result → record 列）。
+
+        ``explicit_action``/``report_language`` 同理（OR-COM-cb90db57）：按日列表像
+        /history/stocks 个股栏一样，从 raw_result 顶层与 summary/dashboard 容器提取
+        这两个字段后传入；缺省时只读顶层，其余调用方行为不变。
+        """
+        raw = raw_result if isinstance(raw_result, dict) else {}
+        advice = operation_advice or raw.get("operation_advice") or getattr(record, "operation_advice", None)
+        score = sentiment_score if sentiment_score is not None else getattr(record, "sentiment_score", None)
+        return display_action_fields(
+            operation_advice=advice,
+            explicit_action=explicit_action if explicit_action is not None else raw.get("action"),
+            action_label=raw.get("action_label"),
+            report_type=getattr(record, "report_type", None),
+            report_language=(
+                report_language
+                if report_language is not None
+                else normalize_report_language(raw.get("report_language"))
+            ),
+            sentiment_score=score,
+            guardrail_reason=extract_decision_guardrail_reason(raw),
+        )
 
     def delete_history_records(self, record_ids: List[int]) -> int:
         """
@@ -356,7 +1171,7 @@ class HistoryService:
             return items
 
         except Exception as e:
-            logger.error(f"查询新闻情报失败: {e}", exc_info=True)
+            logger.error(f"Failed to query news intelligence: {e}", exc_info=True)
             return []
 
     def get_news_intel_by_record_id(self, record_id: int, limit: int = 20) -> List[Dict[str, str]]:
@@ -383,7 +1198,7 @@ class HistoryService:
             return self.get_news_intel(query_id=record.query_id, limit=limit)
 
         except Exception as e:
-            logger.error(f"根据 record_id 查询新闻情报失败: {e}", exc_info=True)
+            logger.error(f"Failed to query news intelligence by record_id: {e}", exc_info=True)
             return []
 
     def _fallback_news_by_analysis_context(self, query_id: str, limit: int) -> List[Any]:
@@ -512,7 +1327,7 @@ class HistoryService:
         if not result:
             logger.error(f"get_markdown_report: _rebuild_analysis_result returned None for {record_id}")
             raise MarkdownReportGenerationError(
-                f"Failed to rebuild AnalysisResult from raw_result",
+                "Failed to rebuild AnalysisResult from raw_result",
                 record_id=record_id
             )
 
@@ -543,11 +1358,18 @@ class HistoryService:
         """
         try:
             from src.analyzer import AnalysisResult
+            from src.services.candlestick_evidence import extract_candlestick_patterns
             # Extract dashboard data if available
             dashboard = raw_result.get("dashboard", {})
+            context_snapshot = parse_json_field(getattr(record, "context_snapshot", None))
+            news_result_count, news_result_count_known = persisted_news_result_state(
+                raw_result,
+                context_snapshot,
+            )
+            candlestick_patterns = extract_candlestick_patterns(raw_result, context_snapshot)
 
             # Build AnalysisResult with available data
-            return AnalysisResult(
+            result = AnalysisResult(
                 code=raw_result.get("code", record.code),
                 name=raw_result.get("name", record.name),
                 sentiment_score=raw_result.get("sentiment_score", record.sentiment_score or 50),
@@ -556,6 +1378,8 @@ class HistoryService:
                 decision_type=raw_result.get("decision_type", "hold"),
                 confidence_level=raw_result.get("confidence_level", "中"),
                 report_language=normalize_report_language(raw_result.get("report_language")),
+                action=raw_result.get("action"),
+                action_label=raw_result.get("action_label"),
                 dashboard=dashboard,
                 trend_analysis=raw_result.get("trend_analysis", ""),
                 short_term_outlook=raw_result.get("short_term_outlook", ""),
@@ -576,13 +1400,23 @@ class HistoryService:
                 buy_reason=raw_result.get("buy_reason", ""),
                 market_snapshot=raw_result.get("market_snapshot"),
                 search_performed=raw_result.get("search_performed", False),
+                news_result_count=news_result_count,
+                news_result_count_known=news_result_count_known,
+                news_evidence_present=persisted_news_evidence_present(
+                    raw_result, news_result_count
+                ),
                 data_sources=raw_result.get("data_sources", ""),
                 success=raw_result.get("success", True),
                 error_message=raw_result.get("error_message"),
                 current_price=raw_result.get("current_price"),
                 change_pct=raw_result.get("change_pct"),
                 model_used=raw_result.get("model_used"),
+                candlestick_patterns=candlestick_patterns,
             )
+            guardrail_reason = extract_decision_guardrail_reason(raw_result)
+            if guardrail_reason:
+                setattr(result, "guardrail_reason", guardrail_reason)
+            return result
         except Exception as e:
             logger.error(f"Failed to rebuild AnalysisResult: {e}", exc_info=True)
             return None
@@ -609,14 +1443,22 @@ class HistoryService:
         report_time = record.created_at.strftime("%H:%M:%S") if record.created_at else datetime.now().strftime("%H:%M:%S")
         report_language = normalize_report_language(getattr(result, "report_language", "zh"))
         labels = get_report_labels(report_language)
-        analysis_date_label = "Analysis Date" if report_language == "en" else "分析日期"
-        report_time_label = "Report Time" if report_language == "en" else "报告生成时间"
-        reason_label = "Rationale" if report_language == "en" else "操作理由"
-        risk_warning_label = "Risk Warning" if report_language == "en" else "风险提示"
-        technical_heading = "Technicals" if report_language == "en" else "技术面"
-        ma_label = "Moving Averages" if report_language == "en" else "均线"
-        volume_analysis_label = "Volume" if report_language == "en" else "量能"
-        news_heading = "News Flow" if report_language == "en" else "消息面"
+
+        def _label(en: str, zh: str, ko: str) -> str:
+            if report_language == "en":
+                return en
+            if report_language == "ko":
+                return ko
+            return zh
+
+        analysis_date_label = _label("Analysis Date", "分析日期", "분석일")
+        report_time_label = _label("Report Time", "报告生成时间", "생성 시각")
+        reason_label = _label("Rationale", "操作理由", "판단 근거")
+        risk_warning_label = _label("Risk Warning", "风险提示", "리스크 경고")
+        technical_heading = _label("Technicals", "技术面", "기술적 분석")
+        ma_label = _label("Moving Averages", "均线", "이동평균")
+        volume_analysis_label = _label("Volume", "量能", "거래량")
+        news_heading = _label("News Flow", "消息面", "뉴스 흐름")
 
         # Escape markdown special characters in stock name
         name_escaped = self._escape_md(
@@ -625,7 +1467,8 @@ class HistoryService:
 
         # Get signal level
         signal_text, signal_emoji, signal_tag = self._get_signal_level(result)
-        dashboard = result.dashboard if hasattr(result, 'dashboard') and result.dashboard else {}
+        raw_dashboard = getattr(result, 'dashboard', None)
+        dashboard = raw_dashboard if isinstance(raw_dashboard, dict) else {}
 
         report_lines = [
             f"# 📊 {name_escaped} ({result.code}) {labels['report_title']}",
@@ -636,8 +1479,13 @@ class HistoryService:
             "",
         ]
 
+        news_disclosure = empty_news_disclosure(result, report_language)
+        if news_disclosure:
+            report_lines.extend([news_disclosure, ""])
+
         # ========== 舆情与基本面概览（放在最前面）==========
-        intel = dashboard.get('intelligence', {}) if dashboard else {}
+        intel = dashboard.get('intelligence') if isinstance(dashboard, dict) else None
+        intel = intel if isinstance(intel, dict) else {}
         if intel:
             report_lines.extend([
                 f"### 📰 {labels['info_heading']}",
@@ -650,15 +1498,15 @@ class HistoryService:
             if intel.get('earnings_outlook'):
                 report_lines.append(f"**📊 {labels['earnings_outlook_label']}**: {intel['earnings_outlook']}")
             # 风险警报（醒目显示）
-            risk_alerts = intel.get('risk_alerts', [])
-            if risk_alerts:
+            risk_alerts = intel.get('risk_alerts')
+            if isinstance(risk_alerts, list) and risk_alerts:
                 report_lines.append("")
                 report_lines.append(f"**🚨 {labels['risk_alerts_label']}**:")
                 for alert in risk_alerts:
                     report_lines.append(f"- {alert}")
             # 利好催化
-            catalysts = intel.get('positive_catalysts', [])
-            if catalysts:
+            catalysts = intel.get('positive_catalysts')
+            if isinstance(catalysts, list) and catalysts:
                 report_lines.append("")
                 report_lines.append(f"**✨ {labels['positive_catalysts_label']}**:")
                 for cat in catalysts:
@@ -670,10 +1518,12 @@ class HistoryService:
             report_lines.append("")
 
         # ========== 核心结论 ==========
-        core = dashboard.get('core_conclusion', {}) if dashboard else {}
+        core = dashboard.get('core_conclusion') if isinstance(dashboard, dict) else None
+        core = core if isinstance(core, dict) else {}
         one_sentence = core.get('one_sentence', result.analysis_summary)
         time_sense = core.get('time_sensitivity', labels['default_time_sensitivity'])
-        pos_advice = core.get('position_advice', {})
+        pos_advice = core.get('position_advice')
+        pos_advice = pos_advice if isinstance(pos_advice, dict) else {}
 
         report_lines.extend([
             f"### 📌 {labels['core_conclusion_heading']}",
@@ -690,7 +1540,7 @@ class HistoryService:
             report_lines.extend([
                 f"| {labels['position_status_label']} | {labels['action_advice_label']} |",
                 "|---------|---------|",
-                f"| 🆕 **{labels['no_position_label']}** | {pos_advice.get('no_position', localize_operation_advice(result.operation_advice, report_language))} |",
+                f"| 🆕 **{labels['no_position_label']}** | {pos_advice.get('no_position', self._get_display_operation_advice(result, report_language))} |",
                 f"| 💼 **{labels['has_position_label']}** | {pos_advice.get('has_position', labels['continue_holding'])} |",
                 "",
             ])
@@ -698,13 +1548,31 @@ class HistoryService:
         # ========== 行情快照 ==========
         self._append_market_snapshot_to_report(report_lines, result, labels)
 
+        # ========== 近期已确认 K 线形态 ==========
+        from src.services.candlestick_evidence import format_candlestick_evidence
+
+        candlestick_text = format_candlestick_evidence(
+            getattr(result, "candlestick_patterns", None),
+            report_language,
+        )
+        if candlestick_text:
+            report_lines.extend([
+                f"**{labels['candlestick_patterns_label']}**: {candlestick_text}",
+                "",
+            ])
+
         # ========== 数据透视 ==========
-        data_persp = dashboard.get('data_perspective', {}) if dashboard else {}
+        data_persp = dashboard.get('data_perspective') if isinstance(dashboard, dict) else None
+        data_persp = data_persp if isinstance(data_persp, dict) else {}
         if data_persp:
-            trend_data = data_persp.get('trend_status', {})
-            price_data = data_persp.get('price_position', {})
-            vol_data = data_persp.get('volume_analysis', {})
-            chip_data = data_persp.get('chip_structure', {})
+            trend_data = data_persp.get('trend_status')
+            trend_data = trend_data if isinstance(trend_data, dict) else {}
+            price_data = data_persp.get('price_position')
+            price_data = price_data if isinstance(price_data, dict) else {}
+            vol_data = data_persp.get('volume_analysis')
+            vol_data = vol_data if isinstance(vol_data, dict) else {}
+            chip_data = data_persp.get('chip_structure')
+            chip_data = chip_data if isinstance(chip_data, dict) else {}
 
             report_lines.extend([
                 f"### 📊 {labels['data_perspective_heading']}",
@@ -729,7 +1597,7 @@ class HistoryService:
                 bias_status = localize_bias_status(raw_bias_status, report_language)
                 bias_emoji = get_bias_status_emoji(raw_bias_status)
                 report_lines.extend([
-                    f"| {labels['price_metrics_label']} | {labels['current_price_label']} |",
+                    f"| {labels['price_metrics_label']} | {labels['metric_value_label']} |",
                     "|---------|------|",
                     f"| {labels['current_price_label']} | {price_data.get('current_price', 'N/A')} |",
                     f"| {labels['ma5_label']} | {price_data.get('ma5', 'N/A')} |",
@@ -779,45 +1647,110 @@ class HistoryService:
                     ])
 
         # ========== 作战计划 ==========
-        battle = dashboard.get('battle_plan', {}) if dashboard else {}
+        battle = dashboard.get('battle_plan') if isinstance(dashboard, dict) else None
+        battle = battle if isinstance(battle, dict) else {}
         if battle:
             report_lines.extend([
                 f"### 🎯 {labels['battle_plan_heading']}",
                 "",
             ])
             # 狙击点位
-            sniper = battle.get('sniper_points', {})
+            sniper = battle.get('sniper_points')
+            sniper = sniper if isinstance(sniper, dict) else {}
             if sniper:
                 report_lines.extend([
                     f"**📍 {labels['action_points_heading']}**",
                     "",
-                    f"| {labels['action_points_heading']} | {labels['current_price_label']} |",
+                    f"| {labels['level_label']} | {labels['level_price_label']} |",
                     "|---------|------|",
-                    f"| 🎯 {labels['ideal_buy_label']} | {self._clean_sniper_value(sniper.get('ideal_buy', 'N/A'))} |",
-                    f"| 🔵 {labels['secondary_buy_label']} | {self._clean_sniper_value(sniper.get('secondary_buy', 'N/A'))} |",
-                    f"| 🛑 {labels['stop_loss_label']} | {self._clean_sniper_value(sniper.get('stop_loss', 'N/A'))} |",
-                    f"| 🎊 {labels['take_profit_label']} | {self._clean_sniper_value(sniper.get('take_profit', 'N/A'))} |",
+                    f"| {labels['ideal_buy_label']} | {self._clean_sniper_value(sniper.get('ideal_buy', 'N/A'))} |",
+                    f"| {labels['secondary_buy_label']} | {self._clean_sniper_value(sniper.get('secondary_buy', 'N/A'))} |",
+                    f"| {labels['stop_loss_label']} | {self._clean_sniper_value(sniper.get('stop_loss', 'N/A'))} |",
+                    f"| {labels['take_profit_label']} | {self._clean_sniper_value(sniper.get('take_profit', 'N/A'))} |",
                     "",
                 ])
             # 仓位策略
-            position = battle.get('position_strategy', {})
+            position = battle.get('position_strategy')
+            position = position if isinstance(position, dict) else {}
             if position:
                 report_lines.extend([
-                    f"**💰 {labels['suggested_position_label']}**: {position.get('suggested_position', 'N/A')}",
+                    f"**💰 {labels['suggested_position_label']}**: {clean_position_value(position.get('suggested_position'))}",
                     f"- {labels['entry_plan_label']}: {position.get('entry_plan', 'N/A')}",
                     f"- {labels['risk_control_label']}: {position.get('risk_control', 'N/A')}",
                     "",
                 ])
-            # 检查清单
-            checklist = battle.get('action_checklist', []) if battle else []
-            if checklist:
+            # 检查清单（风险 / 缺失 / 通过 分组，风险置顶）
+            checklist = battle.get('action_checklist') if battle else None
+            if isinstance(checklist, list) and checklist:
+                report_lines.extend(build_checklist_markdown_lines(checklist, labels))
+
+        # ========== 信号归因分析 ==========
+        signal_attr = dashboard.get('signal_attribution', {}) if dashboard else {}
+        if signal_attribution_has_content(signal_attr):
+            report_lines.extend([
+                f"### 🧭 {labels.get('signal_attribution_heading', '信号归因分析')}",
+                "",
+            ])
+            weights_line = format_attribution_weights_line(
+                signal_attribution_weight_items(signal_attr), labels
+            )
+            if weights_line:
                 report_lines.extend([
-                    f"**✅ {labels['checklist_heading']}**",
+                    f"**{labels.get('attribution_weights_label', '归因权重')}**: {weights_line}",
                     "",
                 ])
-                for item in checklist:
-                    report_lines.append(f"- {item}")
-                report_lines.append("")
+            bullish = signal_attr.get('strongest_bullish_signal')
+            bearish = signal_attr.get('strongest_bearish_signal')
+            if bullish:
+                report_lines.append(f"**🐂 {labels.get('strongest_bullish_signal_label', '最强看多信号')}**: {bullish}")
+            if bearish:
+                report_lines.append(f"**🐻 {labels.get('strongest_bearish_signal_label', '最强看空信号')}**: {bearish}")
+            report_lines.append("")
+
+        # ========== 多策略综合 ==========
+        strategy_synthesis = normalize_strategy_synthesis_payload(
+            dashboard.get('strategy_synthesis') if dashboard else None
+        )
+        if strategy_synthesis:
+            confidence = strategy_synthesis.get('confidence')
+            confidence_text = f"{confidence:.0%}" if isinstance(confidence, (int, float)) else "N/A"
+            report_lines.extend([
+                f"### 🧩 {labels.get('strategy_synthesis_heading', '多策略综合')}",
+                "",
+                (
+                    f"- {labels.get('strategy_final_signal_label', '综合信号')}: "
+                    f"{localize_strategy_signal(strategy_synthesis.get('final_signal', 'N/A'), report_language)} | "
+                    f"{labels.get('strategy_consensus_level_label', '共识度')}: "
+                    f"{localize_consensus_level(strategy_synthesis.get('consensus_level', 'N/A'), report_language)} | "
+                    f"{labels.get('strategy_conflict_label', '冲突')}: "
+                    f"{localize_conflict_severity(strategy_synthesis.get('conflict_severity', 'none'), report_language)} "
+                    f"({strategy_synthesis.get('conflict_count', 0)}) | "
+                    f"{labels.get('strategy_confidence_label', '置信度')}: {confidence_text}"
+                ),
+            ])
+            summary = localize_strategy_synthesis_summary(strategy_synthesis, report_language)
+            if summary:
+                report_lines.append(f"- {labels.get('strategy_summary_label', '综合说明')}: {summary}")
+            report_lines.append(
+                f"- {labels.get('strategy_supporting_skills_label', '支持策略')}: "
+                f"{self._format_strategy_skill_items(strategy_synthesis.get('supporting_skills'), report_language)}"
+            )
+            report_lines.append(
+                f"- {labels.get('strategy_opposing_skills_label', '反方策略')}: "
+                f"{self._format_strategy_skill_items(strategy_synthesis.get('opposing_skills'), report_language)}"
+            )
+            invalid_count = strategy_invalid_opinion_count(strategy_synthesis)
+            if invalid_count:
+                invalid_label_template = labels.get(
+                    "strategy_invalid_opinions_label",
+                    "另有 {count} 个策略解析失败",
+                )
+                try:
+                    invalid_text = invalid_label_template.format(count=invalid_count)
+                except (KeyError, IndexError):
+                    invalid_text = f"{invalid_label_template}: {invalid_count}"
+                report_lines.append(f"- {invalid_text}")
+            report_lines.append("")
 
         # ========== 如果没有 dashboard，显示传统格式 ==========
         if not dashboard:
@@ -862,6 +1795,26 @@ class HistoryService:
         return "\n".join(report_lines)
 
     @staticmethod
+    def _format_strategy_skill_items(items: Any, report_language: str = "zh") -> str:
+        none_text = get_report_labels(report_language).get("none_label", "None")
+        if not isinstance(items, list):
+            return none_text
+        formatted: List[str] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            skill_id = str(item.get("skill_id") or "").strip()
+            signal = str(item.get("signal") or "").strip()
+            confidence = item.get("confidence")
+            if not skill_id:
+                continue
+            suffix = f"/{localize_strategy_signal(signal, report_language)}" if signal else ""
+            if isinstance(confidence, (int, float)):
+                suffix += f"/{confidence:.0%}"
+            formatted.append(f"{localize_strategy_skill(skill_id, report_language)}{suffix}")
+        return "、".join(formatted) if formatted else none_text
+
+    @staticmethod
     def _escape_md(text: Optional[str]) -> str:
         """Escape markdown special characters."""
         if not text:
@@ -870,20 +1823,45 @@ class HistoryService:
 
     @staticmethod
     def _clean_sniper_value(value: Any) -> str:
-        """Clean sniper point value for display."""
-        if value is None:
-            return "N/A"
-        text = str(value).strip()
-        if not text or text in ("-", "—", "N/A", "None"):
-            return "N/A"
-        return text
+        """Clean sniper point value for display (shared with notification/template paths)."""
+        return clean_sniper_value(value)
+
+    def _get_display_operation_advice(
+        self,
+        result: AnalysisResult,
+        report_language: Optional[str] = None,
+    ) -> str:
+        return display_operation_advice_for_result(
+            result,
+            report_language=report_language or getattr(result, "report_language", "zh"),
+        )
 
     def _get_signal_level(self, result: AnalysisResult) -> Tuple[str, str, str]:
-        """Get signal level based on sentiment score and decision type."""
-        return get_signal_level(
-            result.operation_advice,
+        """Get display text and signal metadata from the resolved action."""
+        report_language = getattr(result, "report_language", "zh")
+        display_fields = display_action_fields_for_result(
+            result,
+            report_language=report_language,
+        )
+        signal_advice = {
+            "buy": "buy",
+            "add": "buy",
+            "hold": "hold",
+            "reduce": "reduce",
+            "sell": "sell",
+            "watch": "watch",
+            "avoid": "hold",
+            "alert": "sell",
+        }.get(display_fields["action"])
+        _, emoji, signal_tag = get_signal_level(
+            signal_advice or self._get_display_operation_advice(result, report_language),
             result.sentiment_score,
-            getattr(result, "report_language", "zh"),
+            report_language,
+        )
+        return (
+            self._get_display_operation_advice(result, report_language),
+            emoji,
+            signal_tag,
         )
 
     @staticmethod
@@ -926,7 +1904,7 @@ class HistoryService:
         lines.extend([
             f"### 📈 {labels['market_snapshot_heading']}",
             "",
-            f"| {labels['price_metrics_label']} | {labels['current_price_label']} |",
+            f"| {labels['price_metrics_label']} | {labels['metric_value_label']} |",
             "|------|------|",
         ])
 

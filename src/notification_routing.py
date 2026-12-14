@@ -12,6 +12,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 ROUTABLE_NOTIFICATION_CHANNELS: Tuple[str, ...] = (
     "wechat",
+    "dingtalk",
     "feishu",
     "telegram",
     "email",
@@ -24,6 +25,7 @@ ROUTABLE_NOTIFICATION_CHANNELS: Tuple[str, ...] = (
     "discord",
     "slack",
     "astrbot",
+    "wecom_aibot",
 )
 ROUTABLE_NOTIFICATION_CHANNEL_SET = frozenset(ROUTABLE_NOTIFICATION_CHANNELS)
 

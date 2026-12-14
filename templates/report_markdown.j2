@@ -2,11 +2,20 @@
 # 🎯 {{ report_date }} {{ labels.dashboard_title }}
 
 > {{ labels.analyzed_prefix }} **{{ results|length }}** {{ labels.stock_unit }} | 🟢{{ labels.buy_label }}:{{ buy_count }} 🟡{{ labels.watch_label }}:{{ hold_count }} 🔴{{ labels.sell_label }}:{{ sell_count }}
+{% if market_status_line %}
+{{ market_status_line }}
+{% endif %}
 
 ## 📊 {{ labels.summary_heading }}
 
 {% for e in enriched %}
-{{ e.signal_emoji }} **{{ e.stock_name }}({{ e.result.code }})**: {{ e.localized_operation_advice }} | {{ labels.score_label }} {{ e.result.sentiment_score }} | {{ e.localized_trend_prediction }}
+{{ e.signal_emoji }} **{{ e.stock_name }}({{ e.result.code }})**: {{ e.signal_text }} | {{ labels.score_label }} {{ e.result.sentiment_score }} | {{ e.localized_trend_prediction }}
+{% if summary_only and e.empty_news_disclosure %}
+{{ e.empty_news_disclosure }}
+{% endif %}
+{% if summary_only and e.result.data_sources and e.result.data_sources|trim %}
+*📋 {{ labels.data_sources_label }}：{{ e.result.data_sources|trim }}*
+{% endif %}
 {% endfor %}
 
 ---
@@ -21,6 +30,9 @@
 
 ## {{ e.signal_emoji }} {{ e.stock_name }} ({{ result.code }})
 
+{% if e.empty_news_disclosure %}
+{{ e.empty_news_disclosure }}
+{% endif %}
 {% if intel %}
 ### 📰 {{ labels.info_heading }}
 
@@ -63,11 +75,15 @@
 {% if pos_advice %}
 | {{ labels.position_status_label }} | {{ labels.action_advice_label }} |
 |---------|---------|
-| 🆕 **{{ labels.no_position_label }}** | {{ pos_advice.get('no_position', localize_operation_advice(result.operation_advice, report_language)) }} |
-| 💼 **{{ labels.has_position_label }}** | {{ pos_advice.get('has_position', labels.continue_holding) }} |
+| 🆕 **{{ labels.no_position_label }}** | {{ md_cell(pos_advice.get('no_position', e.localized_operation_advice)) }} |
+| 💼 **{{ labels.has_position_label }}** | {{ md_cell(pos_advice.get('has_position', labels.continue_holding)) }} |
 {% endif %}
 
 {{ market_snapshot(result) }}
+{% if e.candlestick_evidence %}
+
+**{{ labels.candlestick_patterns_label }}**: {{ e.candlestick_evidence }}
+{% endif %}
 
 {% if data_persp %}
 ### 📊 {{ labels.data_perspective_heading }}
@@ -79,15 +95,15 @@
 
 {% set price_data = data_persp.get('price_position', {}) %}
 {% if price_data %}
-| {{ labels.price_metrics_label }} | {{ labels.current_price_label }} |
+| {{ labels.price_metrics_label }} | {{ labels.metric_value_label }} |
 |---------|------|
-| {{ labels.current_price_label }} | {{ price_data.get('current_price', 'N/A') }} |
-| {{ labels.ma5_label }} | {{ price_data.get('ma5', 'N/A') }} |
-| {{ labels.ma10_label }} | {{ price_data.get('ma10', 'N/A') }} |
-| {{ labels.ma20_label }} | {{ price_data.get('ma20', 'N/A') }} |
-| {{ labels.bias_ma5_label }} | {{ price_data.get('bias_ma5', 'N/A') }}% {{ price_data.get('bias_status', 'N/A') }} |
-| {{ labels.support_level_label }} | {{ price_data.get('support_level', 'N/A') }} |
-| {{ labels.resistance_level_label }} | {{ price_data.get('resistance_level', 'N/A') }} |
+| {{ labels.current_price_label }} | {{ md_cell(price_data.get('current_price')) }} |
+| {{ labels.ma5_label }} | {{ md_cell(price_data.get('ma5')) }} |
+| {{ labels.ma10_label }} | {{ md_cell(price_data.get('ma10')) }} |
+| {{ labels.ma20_label }} | {{ md_cell(price_data.get('ma20')) }} |
+| {{ labels.bias_ma5_label }} | {{ md_cell(price_data.get('bias_ma5')) }}% {{ md_cell(price_data.get('bias_status')) }} |
+| {{ labels.support_level_label }} | {{ md_cell(price_data.get('support_level')) }} |
+| {{ labels.resistance_level_label }} | {{ md_cell(price_data.get('resistance_level')) }} |
 {% endif %}
 
 {% set vol_data = data_persp.get('volume_analysis', {}) %}
@@ -105,6 +121,76 @@
 {% endif %}
 {% endif %}
 
+{% set phase_decision = dashboard.get('phase_decision') or {} %}
+{% set phase_decision_has_content = phase_decision.get('action_window') %}
+{% set phase_decision_has_content = phase_decision_has_content or phase_decision.get('immediate_action') %}
+{% set phase_decision_has_content = phase_decision_has_content or phase_decision.get('watch_conditions') %}
+{% set phase_decision_has_content = phase_decision_has_content or phase_decision.get('next_check_time') %}
+{% set phase_decision_has_content = phase_decision_has_content or phase_decision.get('confidence_reason') %}
+{% set phase_decision_has_content = phase_decision_has_content or phase_decision.get('data_limitations') %}
+{% if phase_decision_has_content %}
+### 🛡️ {{ labels.phase_decision_heading }}
+
+| {{ labels.action_window_label }} | {{ labels.immediate_action_label }} | {{ labels.next_check_time_label }} |
+|---------|---------|---------|
+| {{ md_cell(phase_decision.get('action_window')) }} | {{ md_cell(phase_decision.get('immediate_action')) }} | {{ md_cell(phase_decision.get('next_check_time')) }} |
+
+{% if phase_decision.get('watch_conditions') %}
+**{{ labels.watch_conditions_label }}**:
+{% for condition in phase_decision.get('watch_conditions') %}
+- {{ condition }}
+{% endfor %}
+{% endif %}
+{% if phase_decision.get('confidence_reason') %}
+**{{ labels.confidence_reason_label }}**: {{ phase_decision.get('confidence_reason') }}
+{% endif %}
+{% if phase_decision.get('data_limitations') %}
+**{{ labels.data_limitations_label }}**:
+{% for limitation in phase_decision.get('data_limitations') %}
+- {{ limitation }}
+{% endfor %}
+{% endif %}
+
+{% endif %}
+
+{% set signal_attr = dashboard.get('signal_attribution') or {} %}
+{% set signal_attr_weights = signal_attribution_weight_items(signal_attr) %}
+{% if signal_attribution_has_content(signal_attr) %}
+### 🧭 {{ labels.signal_attribution_heading }}
+
+{% if signal_attr_weights %}
+**{{ labels.attribution_weights_label }}**: {{ attribution_weights_line(signal_attr_weights) }}
+{% endif %}
+
+{% if signal_attr.get('strongest_bullish_signal') %}
+**🟢 {{ labels.strongest_bullish_signal_label }}**: {{ signal_attr.get('strongest_bullish_signal') }}
+{% endif %}
+{% if signal_attr.get('strongest_bearish_signal') %}
+**🔴 {{ labels.strongest_bearish_signal_label }}**: {{ signal_attr.get('strongest_bearish_signal') }}
+{% endif %}
+
+{% endif %}
+
+{% set strategy_synthesis = normalize_strategy_synthesis_payload(dashboard.get('strategy_synthesis')) %}
+{% if strategy_synthesis %}
+### 🧩 {{ labels.strategy_synthesis_heading }}
+
+{% set strategy_confidence = strategy_synthesis.get('confidence') %}
+- {{ labels.strategy_final_signal_label }}: {{ localize_strategy_signal(strategy_synthesis.get('final_signal', 'N/A'), report_language) }} | {{ labels.strategy_consensus_level_label }}: {{ localize_consensus_level(strategy_synthesis.get('consensus_level', 'N/A'), report_language) }} | {{ labels.strategy_conflict_label }}: {{ localize_conflict_severity(strategy_synthesis.get('conflict_severity', 'none'), report_language) }} ({{ strategy_synthesis.get('conflict_count', 0) }}) | {{ labels.strategy_confidence_label }}: {{ '%.0f%%' | format(strategy_confidence * 100) if strategy_confidence is number else 'N/A' }}
+{% if localize_strategy_synthesis_summary(strategy_synthesis, report_language) %}- {{ labels.strategy_summary_label }}: {{ localize_strategy_synthesis_summary(strategy_synthesis, report_language) }}{% endif %}
+{% set supporting_skills = strategy_synthesis.get('supporting_skills') or [] %}
+{% set opposing_skills = strategy_synthesis.get('opposing_skills') or [] %}
+- {{ labels.strategy_supporting_skills_label }}: {% if supporting_skills %}{% for item in supporting_skills %}{{ localize_strategy_skill(item.get('skill_id'), report_language) }}{% if item.get('signal') %}/{{ localize_strategy_signal(item.get('signal'), report_language) }}{% endif %}{% if item.get('confidence') is number %}/{{ '%.0f%%' | format(item.get('confidence') * 100) }}{% endif %}{{ '、' if not loop.last else '' }}{% endfor %}{% else %}{{ labels.none_label }}{% endif %}
+- {{ labels.strategy_opposing_skills_label }}: {% if opposing_skills %}{% for item in opposing_skills %}{{ localize_strategy_skill(item.get('skill_id'), report_language) }}{% if item.get('signal') %}/{{ localize_strategy_signal(item.get('signal'), report_language) }}{% endif %}{% if item.get('confidence') is number %}/{{ '%.0f%%' | format(item.get('confidence') * 100) }}{% endif %}{{ '、' if not loop.last else '' }}{% endfor %}{% else %}{{ labels.none_label }}{% endif %}
+{% set invalid_opinion_count = strategy_invalid_opinion_count(strategy_synthesis) %}
+{% if invalid_opinion_count and invalid_opinion_count > 0 %}- {{ labels.strategy_invalid_opinions_label.format(count=invalid_opinion_count) }}
+{% endif %}
+{% for conflict in (strategy_synthesis.get('conflicts') or [])[:3] %}
+{% if conflict.get('conflict_type') %}- {{ localize_conflict_severity(conflict.get('severity', 'medium'), report_language) }}: {{ localize_strategy_conflict_description(conflict.get('conflict_type'), report_language) }}{% if conflict.get('participants') %}（{% for participant in conflict.get('participants') %}{{ localize_strategy_skill(participant, report_language) }}{{ '、' if not loop.last else '' }}{% endfor %}）{% endif %}{% endif %}
+{% endfor %}
+
+{% endif %}
+
 {% if battle %}
 ### 🎯 {{ labels.battle_plan_heading }}
 
@@ -112,26 +198,25 @@
 {% if sniper %}
 **📍 {{ labels.action_points_heading }}**
 
-| {{ labels.action_points_heading }} | {{ labels.current_price_label }} |
+| {{ labels.level_label }} | {{ labels.level_price_label }} |
 |---------|------|
-| 🎯 {{ labels.ideal_buy_label }} | {{ clean_sniper(sniper.get('ideal_buy')) }} |
-| 🔵 {{ labels.secondary_buy_label }} | {{ clean_sniper(sniper.get('secondary_buy')) }} |
-| 🛑 {{ labels.stop_loss_label }} | {{ clean_sniper(sniper.get('stop_loss')) }} |
-| 🎊 {{ labels.take_profit_label }} | {{ clean_sniper(sniper.get('take_profit')) }} |
+| {{ labels.ideal_buy_label }} | {{ clean_sniper(sniper.get('ideal_buy')) }} |
+| {{ labels.secondary_buy_label }} | {{ clean_sniper(sniper.get('secondary_buy')) }} |
+| {{ labels.stop_loss_label }} | {{ clean_sniper(sniper.get('stop_loss')) }} |
+| {{ labels.take_profit_label }} | {{ clean_sniper(sniper.get('take_profit')) }} |
 {% endif %}
 
 {% set position = battle.get('position_strategy', {}) %}
 {% if position %}
-**💰 {{ labels.suggested_position_label }}**: {{ position.get('suggested_position', 'N/A') }}
+**💰 {{ labels.suggested_position_label }}**: {{ clean_position(position.get('suggested_position')) }}
 - {{ labels.entry_plan_label }}: {{ position.get('entry_plan', 'N/A') }}
 - {{ labels.risk_control_label }}: {{ position.get('risk_control', 'N/A') }}
 {% endif %}
 
 {% set checklist = battle.get('action_checklist', []) %}
 {% if checklist %}
-**✅ {{ labels.checklist_heading }}**
-{% for item in checklist %}
-- {{ item }}
+{% for line in checklist_lines(checklist) -%}
+{{ line }}
 {% endfor %}
 {% endif %}
 {% endif %}
@@ -151,8 +236,12 @@
 | {{ labels.time_label }} | {{ labels.score_label }} | {{ labels.advice_label }} | {{ labels.trend_label }} |
 |------|------|------|------|
 {% for h in hist %}
-| {{ h.created_at[:16] if h.created_at else 'N/A' }} | {{ h.sentiment_score or 'N/A' }} | {{ localize_operation_advice(h.operation_advice or 'N/A', report_language) }} | {{ localize_trend_prediction(h.trend_prediction or 'N/A', report_language) }} |
+| {{ md_cell(h.created_at[:16] if h.created_at else None) }} | {{ md_cell(h.sentiment_score) }} | {{ md_cell(h.action_label or localize_action_label(h.action, report_language) or localize_operation_advice(h.operation_advice or 'N/A', report_language)) }} | {{ md_cell(localize_trend_prediction(h.trend_prediction or 'N/A', report_language)) }} |
 {% endfor %}
+{% endif %}
+
+{% if result.data_sources and result.data_sources|trim %}
+*📋 {{ labels.data_sources_label }}：{{ result.data_sources|trim }}*
 {% endif %}
 
 ---
