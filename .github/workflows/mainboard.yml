@@ -1,4 +1,10 @@
-name: 沪深主板放量扫描
+name: A股智能选股与自选股分析
+run-name: >-
+  ${{ github.event_name == 'push' && '代码更新 · 公开数据检查（不推送）'
+      || (inputs.session == 'noon' || github.event.schedule == '40 3 * * 1-5') && '午间 · 主板推荐和自选股'
+      || (inputs.session == 'close' || github.event.schedule == '30 7 * * 1-5') && '收盘 · 主板推荐和自选股'
+      || inputs.session == 'replay' && format('历史回放 · {0}', inputs.replay_date)
+      || format('配置测试 · {0}（不生成正式报告）', inputs.session) }}
 on:
   push:
     branches: [main]
@@ -13,10 +19,10 @@ on:
   workflow_dispatch:
     inputs:
       session:
-        description: 自检选 test-all，午休选 noon，盘后选 close，回放选 replay
+        description: 正式双报告选 close（收盘后）或 noon（午休），replay 为历史回放，test 开头仅测试
         type: choice
-        options: [test-all, test-data, test-feishu, test-ai, noon, close, replay]
-        default: test-all
+        options: [close, noon, replay, test-all, test-data, test-feishu, test-ai]
+        default: close
       replay_date:
         description: 仅回放填写，最近180天内已结束的交易日 YYYY-MM-DD
         type: string

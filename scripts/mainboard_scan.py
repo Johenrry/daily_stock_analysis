@@ -261,7 +261,7 @@ def check_data(now):
 
 
 def diagnose(mode, now, send):
-    lines = ["沪深主板 · 配置自检"]
+    lines = [f"## 配置自检 · {mode}", "本次仅测试配置。正式双报告请新建运行，午休选 noon，收盘后选 close。"]
     failed = []
     if mode in ("test-all", "test-data"):
         try:

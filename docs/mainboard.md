@@ -1,14 +1,14 @@
-# 沪深主板放量扫描
+# A股智能选股与自选股分析
 
-交易日 11:40、15:30 各扫描一次。每次先发“主板推荐”，再发“我的自选股”。旧的“每日股票分析”保留手动运行。Web、桌面端和 Docker 没有新增开关。
+仓库只保留 mainboard.yml。交易日 11:40、15:30 各扫描一次。每次先发“主板推荐”，再发“我的自选股”。
 
 ## 在自己的 Fork 中启用
 
-1. 将交付包中的同名文件按原目录放在仓库根目录，包含隐藏的 .github。使用 GitHub 网页编辑或本地 Git 将变更保存到默认分支。若 Fork 版本不同，原 00-daily-analysis.yml 只需移除 schedule 段，避免 18 点另发一次。不要将密钥写入文件。
+1. 确认默认分支包含 .github/workflows/mainboard.yml。不要将密钥写入文件。
 2. 打开 Settings → Secrets and variables → Actions。在 Repository secrets 填写 FEISHU_WEBHOOK_URL 和 STOCK_LIST。签名和关键词校验分别用 FEISHU_WEBHOOK_SECRET 和 FEISHU_WEBHOOK_KEYWORD。已有同名仓库密钥直接复用。
 3. 默认使用免费数据源，无需 Tushare 积分，已有 Token 可保留。仅主动设置仓库变量 MAINBOARD_USE_TUSHARE=true 时，午间和收盘改用原 Tushare 数据通道，需设置 TUSHARE_TOKEN 并具备相应权限。自检和回放仍走免费源。
 4. 可选百炼。Secrets 添加 LLM_DASHSCOPE_API_KEY。Variables 添加 LLM_DASHSCOPE_MODELS，填控制台可用的一个模型 ID，多个只用首个。LLM_DASHSCOPE_BASE_URL 选填，默认北京 https://dashscope.aliyuncs.com/compatible-mode/v1 ，新加坡填 https://dashscope-intl.aliyuncs.com/compatible-mode/v1 。密钥须匹配[地域和地址](https://help.aliyun.com/zh/model-studio/base-url)。仅使用支持 OpenAI 兼容 chat/completions 的模型。启用后将入选个股报告逐只发给模型，可能计费。模型只补充风险说明，超时或失败保留规则结果。
-5. 在 Actions 启用工作流，选择“沪深主板放量扫描” → Run workflow。交易日午休选 noon，15 点以后当天选 close。非交易日静默，时段错误或数据故障会尝试发出告警。自动触发按北京时间 11:40 和 15:30，排队与执行会推迟送达。午间延迟至开盘后不会使用下午的快照冒充午盘。停用可在工作流菜单选 Disable workflow。
+5. 在 Actions 选择“A股智能选股与自选股分析” → Run workflow。默认 close 用于交易日 15 点后，午休选 noon。非交易日静默，时段错误或数据故障会尝试发出告警。自动触发按北京时间 11:40 和 15:30，排队与执行会推迟送达。午间延迟至开盘后不会使用下午的快照冒充午盘。停用可在工作流菜单选 Disable workflow。
 6. 本地验证用 Python 3.13，先执行 python -m pip install -r scripts/mainboard-requirements.txt，再执行 python -m unittest discover -s tests -p test_mainboard.py。实际运行需先设置环境变量，再执行 python -m scripts.mainboard_scan close，会发送飞书。
 
 ## 自选股
@@ -19,7 +19,7 @@ STOCK_LIST 可只填一个六位代码，保留前导零。多只可填 `000001,
 
 ## 首次使用
 
-在 Actions 选择“沪深主板放量扫描”，点 Run workflow，选 main 和 test-all。查看运行步骤的结果和飞书消息。如未配置百炼，请分开运行 test-data 和 test-feishu。test-all 中任一项失败都会标红，其他项目仍会尝试。
+如需单独检查配置，点 Run workflow，选 main 和 test-all。该模式只发一条测试消息。请从工作流首页新建运行来切换模式，旧记录的 Re-run jobs 会沿用原来的模式。如未配置百炼，请分开运行 test-data 和 test-feishu。
 
 | session | 作用 |
 |---|---|
