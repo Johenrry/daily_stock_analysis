@@ -7,7 +7,8 @@ import os
 
 import pandas as pd
 
-from scripts.mainboard_scan import deliver, diagnose, scan
+from scripts.mainboard_scan import deliver, diagnose, failure_notice, scan
+from scripts.mainboard_session import resolve, SCHEDULES
 from data_provider import mainboard_free as free
 from src.mainboard_rules import Quote, Rules, eligible, parse_quote, quality, technical
 from data_provider.mainboard_value import valuation
@@ -19,6 +20,39 @@ from data_provider.mainboard_news import collect
 
 
 class TestMainboard(unittest.TestCase):
+    def test_scheduled_session_ignores_manual_defaults(self):
+        lunch = datetime(2026, 12, 15, 11, 59)
+        afternoon = lunch.replace(hour=15, minute=30)
+        for cron in ("40 3 * * 1-5", "12 4 * * 1-5", ""):
+            self.assertEqual(resolve("schedule", cron, "close", lunch), "noon")
+        for cron in ("30 7 * * 1-5", "18 8 * * 1-5", ""):
+            self.assertEqual(resolve("schedule", cron, "noon", afternoon), "close")
+        # Late noon jobs cannot silently turn into duplicate closing reports.
+        self.assertEqual(resolve("schedule", "40 3 * * 1-5", "close", afternoon), "noon")
+        with self.assertRaises(ValueError):
+            resolve("schedule", "", "close", lunch.replace(hour=13))
+        for selection in ("noon", "close", "test-all", "replay"):
+            self.assertEqual(resolve("workflow_dispatch", "", selection, lunch), selection)
+
+    def test_workflow_uses_resolved_session(self):
+        import yaml
+        path = Path(__file__).resolve().parents[1] / ".github/workflows/mainboard.yml"
+        workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        self.assertEqual({row["cron"] for row in workflow["on"]["schedule"]}, set(SCHEDULES))
+        steps = workflow["jobs"]["scan"]["steps"]
+        slot = next(step for step in steps if step.get("id") == "slot")
+        self.assertIn("mainboard_session.py", slot["run"])
+        scan_step = next(step for step in steps if "SESSION" in step.get("env", {}))
+        self.assertEqual(scan_step["env"]["SESSION"], "${{ steps.slot.outputs.session }}")
+
+    def test_specific_alerts_hide_provider_details(self):
+        lunch = datetime(2026, 12, 15, 11, 59)
+        notice = failure_notice("close", lunch, RuntimeError("Before close"))
+        self.assertIn("11:59", notice)
+        self.assertIn("noon", notice)
+        self.assertIn("95%", failure_notice("noon", lunch, RuntimeError("Insufficient fresh quotes")))
+        self.assertNotIn("secret", failure_notice("noon", lunch, RuntimeError("secret")))
+
     @patch("data_provider.mainboard_news._read")
     def test_news_source_dates_and_deduplication(self, read):
         service = Mock(is_available=True, format_intel_report=SearchService().format_intel_report)
@@ -179,6 +213,19 @@ class TestMainboard(unittest.TestCase):
         self.assertEqual(watch_codes("600519，sh600519 000001.sz\n300750,688001,920001,SH000001"),
                          (["600519.SH", "000001.SZ"], 4))
         self.assertEqual(watch_codes(""), ([], 0))
+
+    @patch("scripts.mainboard_scan.time.sleep")
+    def test_delivery_marker_tracks_both_cards_even_with_coverage_warning(self, sleep):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "output"
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                result = ("推荐", [], 1, ["自选股"])
+                with self.assertRaisesRegex(RuntimeError, "delivery"):
+                    deliver(result, Mock(side_effect=[True, False]))
+                self.assertFalse(output.exists())
+                with self.assertRaisesRegex(RuntimeError, "coverage"):
+                    deliver(result, Mock(return_value=True))
+                self.assertEqual(output.read_text().strip(), "delivered=yes")
 
     @patch("scripts.mainboard_scan.time.sleep")
     def test_empty_recommendations_and_failed_first_delivery(self, sleep):

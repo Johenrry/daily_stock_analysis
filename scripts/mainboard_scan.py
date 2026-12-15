@@ -265,8 +265,14 @@ def deliver(result, send):
     time.sleep(1.2)
     if not send("\n\n".join(watch)):
         failed = True
-    if failed or missing:
-        raise RuntimeError("Incomplete financial coverage or delivery")
+    if failed:
+        raise RuntimeError("Incomplete delivery")
+    # A coverage warning still counts as two delivered cards for scheduled retries.
+    if os.getenv("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("delivered=yes", file=output)
+    if missing:
+        raise RuntimeError("Incomplete financial coverage")
 
 
 def check_data(now):
@@ -342,6 +348,29 @@ def diagnose(mode, now, send):
         raise RuntimeError("Failed checks: " + ", ".join(failed))
 
 
+def failure_notice(session, now, error):
+    reasons = {
+        "Before close": "交易尚未收盘。午休请选 noon，收盘报告请在 15:00 后运行。",
+        "Outside lunch break": "已超出午间窗口（11:30 至 13:00 前），无法还原午间快照。",
+        "Insufficient fresh quotes": "符合本时段的行情快照不足 95%，未使用过期价格。",
+        "Incomplete calendar": "交易日历覆盖不足，无法核对交易日。",
+        "Incomplete mainboard universe": "主板名单不完整。",
+        "Insufficient replay data": "回放日行情覆盖不足。",
+        "Too few complete 60-day histories": "连续 60 日行情覆盖不足 85%。",
+        "Replay date is not a trading day": "指定回放日期不是交易日。",
+    }
+    key = str(error)
+    if key in ("Incomplete history", "Incomplete free daily data", "Both daily data providers failed"):
+        reason = "历史日线获取失败或覆盖不足。"
+    elif key.startswith("trade_cal failed:"):
+        reason = "交易日历读取失败。"
+    elif key.startswith("stock_basic failed:"):
+        reason = "主板名单读取失败。"
+    else:
+        reason = reasons.get(key, "无法确认本期名单，请查看本次 Actions 运行日志。")
+    return f"主板扫描失败（{session}，北京时间 {now:%m-%d %H:%M}）。{reason}"
+
+
 def main():
     from data_provider.mainboard_free import FreeMarket
     from src.config import get_config
@@ -382,7 +411,7 @@ def main():
         if replay and result is None:
             raise RuntimeError("Replay date is not a trading day")
     except Exception as error:
-        send("主板扫描失败，无法确认本期名单。请检查运行时段、行情覆盖和数据权限。")
+        send(failure_notice(args.session, now, error))
         raise RuntimeError(f"Scan failed: {error if isinstance(error, RuntimeError) else type(error).__name__}") from None
     if result:
         deliver(result, send)

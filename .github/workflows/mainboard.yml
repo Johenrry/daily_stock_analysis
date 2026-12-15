@@ -1,8 +1,13 @@
 name: A股智能选股与自选股分析
 run-name: >-
   ${{ github.event_name == 'push' && '代码更新 · 公开数据检查（不推送）'
-      || (inputs.session == 'noon' || github.event.schedule == '40 3 * * 1-5') && '午间 · 主板推荐和自选股'
-      || (inputs.session == 'close' || github.event.schedule == '30 7 * * 1-5') && '收盘 · 主板推荐和自选股'
+      || github.event_name == 'schedule' && github.event.schedule == '12 4 * * 1-5' && '午间 · 检查是否漏发'
+      || github.event_name == 'schedule' && github.event.schedule == '18 8 * * 1-5' && '收盘 · 检查是否漏发'
+      || github.event_name == 'schedule' && github.event.schedule == '40 3 * * 1-5' && '午间 · 主板推荐和自选股'
+      || github.event_name == 'schedule' && github.event.schedule == '30 7 * * 1-5' && '收盘 · 主板推荐和自选股'
+      || github.event_name == 'schedule' && '定时 · 主板推荐和自选股'
+      || inputs.session == 'noon' && '午间 · 主板推荐和自选股'
+      || inputs.session == 'close' && '收盘 · 主板推荐和自选股'
       || inputs.session == 'replay' && format('历史回放 · {0}', inputs.replay_date)
       || format('配置测试 · {0}（不生成正式报告）', inputs.session) }}
 on:
@@ -18,7 +23,9 @@ on:
       - 'src/mainboard*.py'
   schedule:
     - cron: '40 3 * * 1-5'
+    - cron: '12 4 * * 1-5'
     - cron: '30 7 * * 1-5'
+    - cron: '18 8 * * 1-5'
   workflow_dispatch:
     inputs:
       session:
@@ -37,6 +44,9 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.event_name == 'push' && github.run_id || 'mainboard-reports' }}
+      cancel-in-progress: false
     env:
       TZ: Asia/Shanghai
     timeout-minutes: 90
@@ -44,26 +54,49 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - name: 区分定时任务和手动运行
+        if: github.event_name != 'push'
+        id: slot
+        env:
+          TRIGGER_CRON: ${{ github.event.schedule }}
+          MANUAL_SESSION: ${{ inputs.session }}
+        run: python3 scripts/mainboard_session.py
+      - name: 检查当日同一时段是否已完成
+        if: steps.slot.outputs.session == 'noon' || steps.slot.outputs.session == 'close'
+        uses: actions/cache/restore@v4
+        id: sent
+        with:
+          lookup-only: true
+          path: .mainboard-delivered
+          key: ${{ steps.slot.outputs.key }}
+      - name: 判断是否需要扫描
+        id: gate
+        if: github.event_name != 'schedule' || steps.sent.outputs.cache-hit != 'true'
+        run: echo 'scan=yes' >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v6
+        if: steps.gate.outputs.scan == 'yes'
         with:
           python-version: '3.13'
           cache: pip
           cache-dependency-path: scripts/mainboard-requirements.txt
       - run: python -m pip install -r scripts/mainboard-requirements.txt
+        if: steps.gate.outputs.scan == 'yes'
       - run: python -m unittest discover -s tests -p test_mainboard.py
+        if: steps.gate.outputs.scan == 'yes'
       - name: 提交后验证公开数据（不使用密钥）
         if: github.event_name == 'push'
         run: python -m scripts.mainboard_scan test-data
       - uses: actions/cache@v4
-        if: github.event_name == 'schedule' || inputs.session == 'noon' || inputs.session == 'close' || inputs.session == 'replay'
+        if: steps.gate.outputs.scan == 'yes' && (steps.slot.outputs.session == 'noon' || steps.slot.outputs.session == 'close' || steps.slot.outputs.session == 'replay')
         with:
           path: .mainboard-cache
           key: mainboard-csv-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: mainboard-csv-v1-
       - name: 主板扫描或配置自检
-        if: github.event_name != 'push'
+        id: report
+        if: github.event_name != 'push' && steps.gate.outputs.scan == 'yes'
         env:
-          SESSION: ${{ inputs.session || (github.event.schedule == '40 3 * * 1-5' && 'noon' || 'close') }}
+          SESSION: ${{ steps.slot.outputs.session }}
           REPLAY_DATE: ${{ inputs.replay_date }}
           STOCK_LIST: ${{ secrets.STOCK_LIST }}
           MAINBOARD_USE_TUSHARE: ${{ vars.MAINBOARD_USE_TUSHARE }}
@@ -83,3 +116,12 @@ jobs:
           LLM_DASHSCOPE_BASE_URL: ${{ vars.LLM_DASHSCOPE_BASE_URL }}
           LLM_DASHSCOPE_MODELS: ${{ vars.LLM_DASHSCOPE_MODELS }}
         run: python -m scripts.mainboard_scan "$SESSION" --date "$REPLAY_DATE"
+      - name: 记录当日时段已完成
+        id: mark
+        if: always() && steps.report.outputs.delivered == 'yes' && steps.sent.outputs.cache-hit != 'true' && (steps.slot.outputs.session == 'noon' || steps.slot.outputs.session == 'close')
+        run: touch .mainboard-delivered
+      - uses: actions/cache/save@v4
+        if: always() && steps.mark.outcome == 'success'
+        with:
+          path: .mainboard-delivered
+          key: ${{ steps.slot.outputs.key }}
