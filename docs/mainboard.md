@@ -2,7 +2,9 @@
 
 仓库只保留 mainboard.yml。交易日 11:40、15:30 各扫描一次。每次先发“主板推荐”，再发“我的自选股”。
 
-定时任务按触发的 cron 确定时段，忽略手动表单默认值。12:12、16:18 另有两次漏发检查，和正式运行串行执行。使用 GitHub Actions 缓存记录北京时间当日各时段是否成功完成，有记录则跳过自动扫描。手动运行仍会执行并更新对应记录。缓存失效或上次只发出部分消息时可能重复推送。若午间任务延迟到 13:00 以后，程序会提示错过窗口，不会改发收盘数据。所有触发时间均为北京时间，实际运行取决于 GitHub 排队情况。
+工作流使用北京时间（Asia/Shanghai）。12:12、16:18 各有一次漏发检查，与正式运行串行执行。自动任务在工作流入口和扫描前分别核对北京时间，只允许在工作日 11:40 至 13:00 前启动午间扫描、15:30 至 18:00 前启动收盘扫描。提前、超时或时段不符的任务只记日志，不发飞书，不记录已发送。实际送达时间还取决于 GitHub 排队和扫描耗时。
+
+GitHub Actions 缓存记录北京时间当日各时段是否已发出两份报告，有记录则跳过自动扫描。手动运行仍会执行并更新对应记录。缓存失效或上次只发出部分消息时可能重复推送。
 
 ## 在自己的 Fork 中启用
 
@@ -10,7 +12,7 @@
 2. 打开 Settings → Secrets and variables → Actions。在 Repository secrets 填写 FEISHU_WEBHOOK_URL 和 STOCK_LIST。签名和关键词校验分别用 FEISHU_WEBHOOK_SECRET 和 FEISHU_WEBHOOK_KEYWORD。已有同名仓库密钥直接复用。
 3. 默认使用免费数据源，无需 Tushare 积分，已有 Token 可保留。仅主动设置仓库变量 MAINBOARD_USE_TUSHARE=true 时，午间和收盘的交易日、名单和历史行情改用 Tushare，财务、行业和估值仍使用东方财富，需设置 TUSHARE_TOKEN 并具备相应权限。自检和回放仍走免费源。
 4. 可选百炼。Secrets 添加 LLM_DASHSCOPE_API_KEY。Variables 添加 LLM_DASHSCOPE_MODELS，填控制台可用的模型 ID。LLM_DASHSCOPE_BASE_URL 选填，默认北京 https://dashscope.aliyuncs.com/compatible-mode/v1 ，新加坡填 https://dashscope-intl.aliyuncs.com/compatible-mode/v1 。密钥须匹配[地域和地址](https://help.aliyun.com/zh/model-studio/base-url)。使用支持 OpenAI 兼容 chat/completions 流式输出的文本模型。正式报告逐股调用，可能计费，超时或失败保留规则结果。
-5. 在 Actions 选择“A股智能选股与自选股分析” → Run workflow。默认 close 用于交易日 15 点后，午休选 noon。非交易日静默，时段错误或数据故障会尝试发出告警。自动触发按北京时间 11:40 和 15:30，排队与执行会推迟送达。午间延迟至开盘后不会使用下午的快照冒充午盘。停用可在工作流菜单选 Disable workflow。
+5. 在 Actions 选择“A股智能选股与自选股分析” → Run workflow。默认 close 用于交易日 15 点后，午休选 noon。非交易日静默。手动选错时段或扫描发生数据故障会尝试发出告警。停用可在工作流菜单选 Disable workflow。
 6. 本地验证用 Python 3.13，先执行 python -m pip install -r scripts/mainboard-requirements.txt，再执行 python -m unittest discover -s tests -p test_mainboard.py。实际运行需先设置环境变量，再执行 python -m scripts.mainboard_scan close，会发送飞书。
 
 ## 自选股

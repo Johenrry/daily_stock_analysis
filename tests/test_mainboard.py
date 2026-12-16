@@ -7,7 +7,7 @@ import os
 
 import pandas as pd
 
-from scripts.mainboard_scan import deliver, diagnose, failure_notice, scan
+from scripts.mainboard_scan import deliver, diagnose, failure_notice, main, scan
 from scripts.mainboard_session import resolve, SCHEDULES
 from data_provider import mainboard_free as free
 from src.mainboard_rules import Quote, Rules, eligible, parse_quote, quality, technical
@@ -23,26 +23,56 @@ class TestMainboard(unittest.TestCase):
     def test_scheduled_session_ignores_manual_defaults(self):
         lunch = datetime(2026, 12, 15, 11, 59)
         afternoon = lunch.replace(hour=15, minute=30)
-        for cron in ("40 3 * * 1-5", "12 4 * * 1-5", ""):
+        for cron in ("40 11 * * 1-5", ""):
             self.assertEqual(resolve("schedule", cron, "close", lunch), "noon")
-        for cron in ("30 7 * * 1-5", "18 8 * * 1-5", ""):
+        for cron in ("30 15 * * 1-5", ""):
             self.assertEqual(resolve("schedule", cron, "noon", afternoon), "close")
         # Late noon jobs cannot silently turn into duplicate closing reports.
-        self.assertEqual(resolve("schedule", "40 3 * * 1-5", "close", afternoon), "noon")
-        with self.assertRaises(ValueError):
-            resolve("schedule", "", "close", lunch.replace(hour=13))
+        self.assertEqual(resolve("schedule", "40 11 * * 1-5", "close", afternoon), "skip")
+        self.assertEqual(resolve("schedule", "", "close", lunch.replace(hour=13)), "skip")
         for selection in ("noon", "close", "test-all", "replay"):
             self.assertEqual(resolve("workflow_dispatch", "", selection, lunch), selection)
+
+    def test_early_trigger_and_backup_windows(self):
+        morning = datetime(2026, 12, 16, 7, 46)
+        for cron in (*SCHEDULES, "40 3 * * 1-5", ""):
+            self.assertEqual(resolve("schedule", cron, "close", morning), "skip")
+        for cron, slot in SCHEDULES.items():
+            minute, hour = map(int, cron.split()[:2])
+            start = morning.replace(hour=hour, minute=minute)
+            self.assertEqual(resolve("schedule", cron, "", start), slot)
+            self.assertEqual(resolve("schedule", cron, "", start.replace(minute=minute-1)), "skip")
+            self.assertEqual(resolve("schedule", cron, "", start.replace(day=19)), "skip")
+            end = morning.replace(hour=13 if slot == "noon" else 18, minute=0)
+            self.assertEqual(resolve("schedule", cron, "", end), "skip")
+            self.assertEqual(resolve("schedule", cron, "", end.replace(hour=end.hour-1, minute=59)), slot)
+
+    @patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"})
+    @patch("sys.argv", ["mainboard_scan", "noon"])
+    @patch("src.notification_sender.feishu_sender.FeishuSender")
+    @patch("scripts.mainboard_scan.scan")
+    @patch("scripts.mainboard_scan.datetime")
+    def test_schedule_skips_without_delivery_after_setup(self, clock, run, sender):
+        for hour, minute in ((7, 46), (13, 0), (15, 30)):
+            clock.now.return_value = datetime(2026, 12, 16, hour, minute)
+            main()
+        run.assert_not_called()
+        sender.assert_not_called()
 
     def test_workflow_uses_resolved_session(self):
         import yaml
         path = Path(__file__).resolve().parents[1] / ".github/workflows/mainboard.yml"
         workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         self.assertEqual({row["cron"] for row in workflow["on"]["schedule"]}, set(SCHEDULES))
+        self.assertTrue(all(row["timezone"] == "Asia/Shanghai" for row in workflow["on"]["schedule"]))
         steps = workflow["jobs"]["scan"]["steps"]
+        gate = next(step for step in steps if step.get("id") == "gate")
+        for session in ("noon", "close"):
+            self.assertIn(f"steps.slot.outputs.session == '{session}'", gate["if"])
         slot = next(step for step in steps if step.get("id") == "slot")
         self.assertIn("mainboard_session.py", slot["run"])
         scan_step = next(step for step in steps if "SESSION" in step.get("env", {}))
+        self.assertIn("steps.gate.outputs.scan == 'yes'", scan_step["if"])
         self.assertEqual(scan_step["env"]["SESSION"], "${{ steps.slot.outputs.session }}")
 
     def test_specific_alerts_hide_provider_details(self):

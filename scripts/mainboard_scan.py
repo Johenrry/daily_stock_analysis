@@ -10,6 +10,7 @@ import requests
 
 from data_provider.mainboard_value import snapshot, valuation
 from data_provider.mainboard_free import ERRORS, FreeMarket
+from scripts.mainboard_session import active_slot
 from src.mainboard_rules import Quote, Rules, eligible, parse_quote, quality, technical
 from src.mainboard_watch import describe, watch_codes
 
@@ -382,13 +383,17 @@ def main():
                                             "test-feishu", "test-ai", "replay"])
     parser.add_argument("--date", default="")
     args = parser.parse_args()
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    # Setup and dependency installation can cross a session boundary.
+    if os.getenv("GITHUB_EVENT_NAME") == "schedule" and active_slot(now) != args.session:
+        print(f"Skipping scheduled {args.session} outside its start window (Shanghai {now:%F %T})")
+        return
     if os.getenv("LLM_DASHSCOPE_API_KEY") and os.getenv("LLM_DASHSCOPE_MODELS"):
         os.environ["LLM_CHANNELS"] = "dashscope"
         os.environ["LLM_DASHSCOPE_PROTOCOL"] = "openai"
         if not os.getenv("LLM_DASHSCOPE_BASE_URL"):
             os.environ["LLM_DASHSCOPE_BASE_URL"] = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     config = get_config()
-    now = datetime.now(ZoneInfo("Asia/Shanghai"))
     if args.session not in ("test-data", "test-ai") and not config.feishu_webhook_url:
         raise RuntimeError("Missing FEISHU_WEBHOOK_URL")
     send = FeishuSender(config).send_to_feishu

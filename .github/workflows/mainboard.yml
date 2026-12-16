@@ -1,10 +1,10 @@
 name: A股智能选股与自选股分析
 run-name: >-
   ${{ github.event_name == 'push' && '代码更新 · 公开数据检查（不推送）'
-      || github.event_name == 'schedule' && github.event.schedule == '12 4 * * 1-5' && '午间 · 检查是否漏发'
-      || github.event_name == 'schedule' && github.event.schedule == '18 8 * * 1-5' && '收盘 · 检查是否漏发'
-      || github.event_name == 'schedule' && github.event.schedule == '40 3 * * 1-5' && '午间 · 主板推荐和自选股'
-      || github.event_name == 'schedule' && github.event.schedule == '30 7 * * 1-5' && '收盘 · 主板推荐和自选股'
+      || github.event_name == 'schedule' && github.event.schedule == '12 12 * * 1-5' && '午间 · 检查是否漏发'
+      || github.event_name == 'schedule' && github.event.schedule == '18 16 * * 1-5' && '收盘 · 检查是否漏发'
+      || github.event_name == 'schedule' && github.event.schedule == '40 11 * * 1-5' && '午间 · 主板推荐和自选股'
+      || github.event_name == 'schedule' && github.event.schedule == '30 15 * * 1-5' && '收盘 · 主板推荐和自选股'
       || github.event_name == 'schedule' && '定时 · 主板推荐和自选股'
       || inputs.session == 'noon' && '午间 · 主板推荐和自选股'
       || inputs.session == 'close' && '收盘 · 主板推荐和自选股'
@@ -22,10 +22,14 @@ on:
       - 'scripts/mainboard*'
       - 'src/mainboard*.py'
   schedule:
-    - cron: '40 3 * * 1-5'
-    - cron: '12 4 * * 1-5'
-    - cron: '30 7 * * 1-5'
-    - cron: '18 8 * * 1-5'
+    - cron: '40 11 * * 1-5'
+      timezone: Asia/Shanghai
+    - cron: '12 12 * * 1-5'
+      timezone: Asia/Shanghai
+    - cron: '30 15 * * 1-5'
+      timezone: Asia/Shanghai
+    - cron: '18 16 * * 1-5'
+      timezone: Asia/Shanghai
   workflow_dispatch:
     inputs:
       session:
@@ -71,7 +75,7 @@ jobs:
           key: ${{ steps.slot.outputs.key }}
       - name: 判断是否需要扫描
         id: gate
-        if: github.event_name != 'schedule' || steps.sent.outputs.cache-hit != 'true'
+        if: github.event_name != 'schedule' || ((steps.slot.outputs.session == 'noon' || steps.slot.outputs.session == 'close') && steps.sent.outputs.cache-hit != 'true')
         run: echo 'scan=yes' >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v6
         if: steps.gate.outputs.scan == 'yes'
